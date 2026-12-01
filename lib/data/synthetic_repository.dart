@@ -15,6 +15,7 @@ import '../models/payment.dart';
 import '../models/payloads.dart';
 import '../models/report.dart';
 import '../models/sync_run.dart';
+import '../models/tiller_connection.dart';
 import 'ops_repository.dart';
 
 final _leasePattern = RegExp(r'^[a-f0-9]{24}$');
@@ -459,6 +460,10 @@ class SyntheticRepository implements OpsRepository {
     }
     return chats[chat.id] = SavedChat(summary: chat, version: (version ?? 0) + 1, entries: List.unmodifiable(entries));
   }
+
+  @override
+  Future<TillerConnection> checkTillerConnection() async =>
+      const TillerConnection(TillerConnectionStatus.notConfigured);
 
   @override
   Future<AssistantReply> ask(List<ChatTurn> conversation) async {

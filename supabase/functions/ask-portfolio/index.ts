@@ -10,6 +10,7 @@
 // (OPENAI_API_KEY) live in Supabase function secrets, never in the app.
 import { type Ctx, runTool, TOOL_SPECS, type ToolResult } from "./tools.ts";
 import { languageCode, languageHint, type Reply, renderReplies, say } from "./reply.ts";
+import { readTiller, readTillerStatus, tillerMonthWindow, tillerTool } from "./tiller.ts";
 import { ambiguousDate, datesIn, localizedDate, mentionsDate, requestedWindow } from "./time_window.ts";
 
 const CORS = {
@@ -22,7 +23,9 @@ const json = (body: unknown, status = 200) =>
 
 const SYSTEM = `Choose read-only tools for the final user message, which may be in any language. FUB means Follow Up Boss. Cancellation leads are deals marked cancelled.
 Earlier questions and lookup criteria are context only. Use them to resolve a follow-up, including a short reply to a clarification or a different-language follow-up. A clearly new topic, person, property or period takes priority. In a mixed request, only look up what the user actually asks for.
-Include reply_language when the latest question is in a language other than English or requests a specific language. For a language-neutral reply like a person's name, keep the preceding question's language. When a needed detail or reference is genuinely ambiguous, call clarify_request with one short question in that language. Do not guess a person, result or date.
+For a follow-up on verified Gmail replies, keep get_email_evidence in verified_replies mode. Use the requested property or sender as query, or the requested position in newest-first order. If the user refers to a single reply already selected, keep its query and position. Set detail to summary when asked what a reply said. Gmail evidence covers the saved 90-day search only. Do not imply that a different date range was searched.
+Use get_tiller for spending and largest expenses on a bank or card account. Use spending to calculate a total and largest_expense for a single biggest expense. Keep the prior account and date range in an immediate Tiller follow-up unless the user changes them.
+Include reply_language when the latest question is in a language other than English or requests a specific language. For a language-neutral reply like a person's name, keep the preceding question's language. When a needed detail or reference is genuinely ambiguous, call clarify_request with one short question in that language. If the user supplies missing details, keep the metric from the question that prompted the clarification. Never present internal metric names to the user. Do not guess a person, result or date.
 For hours worked in DoorLoop or another named program, use Time Doctor app usage with the name of the app, not DoorLoop task records. If the user asks about a site during idle time, use idle_by_app to get daily site totals. Typos like "idel" mean idle. For questions about what someone did in DoorLoop, use DoorLoop records and do not equate an update or a task assignment with hours worked.
 For Time Doctor, resolve dates in the supplied business timezone using its current date. An exact day uses date only. A contiguous period uses date and through, inclusive. Do not substitute the latest report for a date or range. If a date format is ambiguous or the user asks for a comparison that cannot be represented as one period, ask what dates to check. Do not add a date for an ordinary latest-hours question or change a previously selected date without a reason.`;
 
@@ -48,10 +51,11 @@ function describeResult(result: ToolResult): Reply {
   return say`The latest report has no details for this lookup.`;
 }
 
-type Lookup = { name: string; args: Record<string, string> };
+type Lookup = { name: string; args: Record<string, string>; reportId?: string };
 type Msg = { role: "user" | "assistant"; text: string; lookups: Lookup[] };
 
-const toolsByName = new Map(TOOL_SPECS.map(tool => [tool.name, tool]));
+const allTools = [...TOOL_SPECS, tillerTool];
+const toolsByName = new Map(allTools.map(tool => [tool.name, tool]));
 const toolGroups = [
   ["list_deals", "get_deal"],
   ["get_overdue_rent", "get_lease", "draft_rent_reminder", "list_tasks"],
@@ -59,6 +63,7 @@ const toolGroups = [
   ["get_email_evidence", "get_deal"],
   ["list_outside_payments"],
   ["get_report_status"],
+  [tillerTool.name],
 ];
 
 function asksAboutAppTime(text: string): boolean {
@@ -71,12 +76,13 @@ const appUsage = (text: string) => /\b(?:app|apps|site|sites|website|websites)\b
   /\b(?:track(?:ed|ing)?|time|use[ds]?|usage|hours?|idle|idel)\b/i.test(text);
 
 function namedSources(text: string): string[] {
+  if (/\btiller\b/i.test(text)) return [tillerTool.name];
   if (asksAboutAppTime(text) || idleByApp(text) || appUsage(text)) return toolGroups[2];
   const categories = [
     fub,
     /\bdoor\s?loop\b/i,
     /\btime\s?doctor\b/i,
-    /\b(?:gmail|attorney emails?|attorney repl(?:y|ies))\b/i,
+    /\b(?:gmail|attorneys?|lawyers?)\b/i,
     /\boutside payments?\b/i,
   ];
   const explicit = categories.flatMap((pattern, i) => pattern.test(text) ? toolGroups[i] : []);
@@ -99,6 +105,25 @@ function lookup(name: unknown, args: unknown): Lookup | null {
   )) };
 }
 
+function idleSiteClarification(text: string, history: Msg[], today: string): Lookup | undefined {
+  const [question, clarification] = history.slice(-2);
+  if (question?.role !== "user" || !idleByApp(question.text) ||
+    clarification?.role !== "assistant" || clarification.lookups.length || text.length > 140) return;
+  const response = text.trim().replace(/[.!?]+$/, "");
+  for (const separator of response.matchAll(/,\s*|\s+(?:(?:and|on|for)\s+)?/gi)) {
+    const person = response.slice(0, separator.index).trim();
+    if (!/^\p{L}[\p{L}\p{M}'’.-]*(?: +\p{L}[\p{L}\p{M}'’.-]*){0,4}$/u.test(person)) continue;
+    const period = requestedWindow(response.slice(separator.index + separator[0].length).trim(), today, true);
+    if (!period) continue;
+    return { name: "get_team_hours", args: {
+      user: person,
+      metric: "idle_by_app",
+      ...(/\bdoor\s?loop\b/i.test(question.text) ? { app: "DoorLoop" } : {}),
+      ...period,
+    } };
+  }
+}
+
 const fub = /\b(?:fub|follow[ -]?up boss)\b/i;
 const cancellation = /\b(?:canceled|cancelled|cancell?ation|cancelad[oa]|annul[ée]e?|storniert[en]?)s?\b/i;
 const allCancelled = /^(?:(?:please\s+)?(?:(?:give|show|list|get|find)(?:\s+me)?|(?:what|which) are)\s+)?(?:(?:all|the|my)\s+)*(?:(?:fub|follow[ -]?up boss)\s+)?(?:canceled|cancelled|cancell?ations?)(?:\s+(?:leads?|deals?))?(?:\s+(?:from|in|on)\s+(?:fub|follow[ -]?up boss))?(?:\s+please)?[.!?]*$/i;
@@ -106,6 +131,22 @@ const followUp = /^(?:(?:and\s+)?(?:what|how) about\b|(?:and|same|only|just)\b)|
 const countOnly = /^(?:(?:solo|solamente) (?:el )?total|just (?:the )?(?:count|total)|(?:le total seulement|seulement le total))(?:[, ]+(?:please|por favor|s’il vous pla[iî]t))?[.!?]*$/i;
 const countLookups = new Set(["list_deals", "list_tasks", "list_outside_payments", "get_overdue_rent", "get_team_hours"]);
 const restateCount = /^(?:and\s+)?how many (?:of )?(?:those|these|them)(?: are there)?[?!.]*$/i;
+const emailTool = "get_email_evidence";
+const verifiedMode = "verified_replies";
+const replyListQuestion = /^(?:please\s+)?(?:which|what) (?:attorneys|lawyers) (?:replied|responded)(?: in (?:the )?(?:last|past) (?:90|ninety) days)?[.!?]*$/i;
+const replyReference = /\b(?:those|these|the) (?:(?:two|\d+|verified|attorney|gmail) )*replies\b|\b(?:that|this) reply\b|\b(?:who was it|when did they (?:reply|respond))\b/i;
+const replySummaryQuestion = /^(?:please )?(?:what (?:did|does) (?:he|she|they|it|the attorney|the lawyer) (?:say|write)(?: in (?:that|this|the) (?:reply|email|message))?|summari[sz]e (?:that|this|the) (?:reply|email|message))[.!?]*$/i;
+const reportIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const largestExpenseQuestion = /\b(?:biggest|largest|highest)(?: single)? (?:expense|purchase|charge)\b/i;
+const spendingQuestion = /\b(?:(?:how much|what) did (?:we|i) spend|total (?:spending|expenses?)|spending total)\b/i;
+const sameExpenseScope = /^(?:and )?(?:what (?:was|is) (?:the |our |my )?(?:biggest|largest|highest)(?: single)? (?:expense|purchase|charge)|(?:how much|what) did (?:we|i) spend)[.!?]*$/i;
+
+function savedLookup(item: any): Lookup | null {
+  const result = lookup(item?.name, item?.args);
+  if (result?.name === emailTool && result.args.mode === verifiedMode &&
+    typeof item.reportId === "string" && reportIdPattern.test(item.reportId)) result.reportId = item.reportId;
+  return result;
+}
 
 function fallback(question: string): { chosen: Lookup[]; answer?: string } {
   const text = question.trim().toLowerCase().replace(/(?:[?!.] |^)(?:answer|reply|respond) in [a-z]+[!.: ]*$/, "").replace(/[?!.]+$/, "");
@@ -168,6 +209,17 @@ async function loadContext(http: typeof fetch, url: string, apikey: string, auth
   };
 }
 
+async function loadReplyReport(http: typeof fetch, url: string, apikey: string, auth: string, ctx: Ctx, reportId: string): Promise<Ctx> {
+  if (ctx.report?.id === reportId) return ctx;
+  const params = new URLSearchParams({
+    select: "id,business_date,generated_at,data_mode,status,report_sections(source,status,collected_at,cutoff,coverage,warnings,payload)",
+    id: "eq." + reportId, data_mode: "eq.live", "report_sections.source": "in.(email_evidence,fub_deals)", limit: "1",
+  });
+  const rows = await rest(http, url, "reports?" + params, apikey, auth);
+  const { report_sections: sections = [], ...report } = (Array.isArray(rows) ? rows[0] : null) ?? {};
+  return { ...ctx, report: report.id ? report : null, sections: Object.fromEntries(sections.map((s: any) => [s.source, s])) };
+}
+
 async function loadTimeHistory(http: typeof fetch, url: string, apikey: string, auth: string, lookups: Lookup[], ctx: Ctx) {
   const windows = lookups.filter(item => item.name === "get_team_hours" && item.args.date);
   const dates = new Set(windows.flatMap(item => datesIn({ date: item.args.date, through: item.args.through })));
@@ -218,18 +270,27 @@ export async function handle(req: Request, env: Env = Deno.env, http: typeof fet
   if (!me.ok) return json({ error: "sign_in_required" }, 401);
   const profile = await rest(http, url, "profiles?select=id,active&active=eq.true&limit=1", apikey, auth);
   if (!Array.isArray(profile) || !profile.length) return json({ error: "no_app_access" }, 403);
-  if (!openaiKey) return json({ error: "assistant_not_configured" }, 503);
+  const authorizedTillerUser = env.get("TILLER_ASSISTANT_USER_ID");
+  const sheetId = env.get("TILLER_SHEET_ID");
+  const credentials = env.get("TILLER_GOOGLE_SERVICE_ACCOUNT");
+  const tillerAllowed = authorizedTillerUser && (await me.json()).id === authorizedTillerUser;
+  const tiller = tillerAllowed && sheetId && credentials ? { sheetId, credentials } : null;
 
   let messages: Msg[];
   try {
     const body = await req.json();
+    if (body?.action === "tiller_status") {
+      if (authorizedTillerUser && !tillerAllowed) return json({ status: "restricted", last_data_date: null });
+      return json(tiller ? await readTillerStatus(http, tiller) : { status: "not_configured", last_data_date: null });
+    }
+    if (!openaiKey) return json({ error: "assistant_not_configured" }, 503);
     messages = (Array.isArray(body?.messages) ? body.messages : [])
       .filter((m: any) => (m?.role === "user" || m?.role === "assistant") && typeof m?.text === "string" && m.text.trim())
       .slice(-12)
       .map((m: any) => ({
         role: m.role, text: String(m.text).slice(0, 2000),
         lookups: m.role === "assistant" && Array.isArray(m.context_tools)
-          ? m.context_tools.slice(0, 4).map((item: any) => lookup(item?.name, item?.args)).filter(Boolean)
+          ? m.context_tools.slice(0, 4).map(savedLookup).filter(Boolean)
           : [],
       }));
   } catch {
@@ -249,11 +310,21 @@ export async function handle(req: Request, env: Env = Deno.env, http: typeof fet
   const isFollowUp = followUp.test(text) || wantsCount ||
     /^(?:where|which (?:site|website|app)|in doorloop|time on doorloop)\b/i.test(text);
   const previous = latest.findLast(message => message.role === "assistant")?.lookups ?? [];
-  const relevantLookups = explicitSource.length ? previous.filter(item => explicitSource.includes(item.name)) : previous;
+  const previousTiller = previous.find(item => item.name === tillerTool.name && item.args.mode !== "balances");
+  const expenseMode = largestExpenseQuestion.test(text) ? "largest_expense" : spendingQuestion.test(text) ? "spending" : undefined;
+  const previousReplies = previous.find(item => item.name === emailTool && item.args.mode === verifiedMode);
+  const wantsReplySummary = replySummaryQuestion.test(text);
+  const replyFollowUp = previousReplies && !fub.test(text) &&
+    explicitSource.every(name => [emailTool, "get_deal", "list_deals"].includes(name)) &&
+    (wantsReplySummary || replyReference.test(text) || (isFollowUp && /\b(?:reply|replied|responded|attorney|deal|property)\b/i.test(text)));
+  const replyPosition = replyFollowUp && (/\b(?:most recent|latest|newest|first)\b/i.test(text) ? "1"
+    : /\bsecond\b/i.test(text) ? "2" : undefined);
+  const relevantLookups = replyFollowUp ? [previousReplies] : explicitSource.length
+    ? previous.filter(item => explicitSource.includes(item.name)) : previous;
   const relatedTools = toolGroups.filter(group => relevantLookups.some(item => group.includes(item.name))).flat();
-  const specs = TOOL_SPECS.filter(tool => explicitSource.length
+  const specs = allTools.filter(tool => (tool.name !== tillerTool.name || tiller) && (replyFollowUp ? tool.name === emailTool : explicitSource.length
     ? explicitSource.includes(tool.name)
-    : !isFollowUp || !relatedTools.length || relatedTools.includes(tool.name));
+    : !isFollowUp || !relatedTools.length || relatedTools.includes(tool.name)));
   const earlierMessages = !explicitSource.length || isFollowUp ? latest.slice(-8) : [];
   const priorQuestions = earlierMessages.filter(message => message.role === "user" &&
       (!explicitSource.length || namedSources(message.text).some(name => explicitSource.includes(name))))
@@ -262,7 +333,9 @@ export async function handle(req: Request, env: Env = Deno.env, http: typeof fet
   const unclearPerson = /^(?:and\s+)?(?:what|how) about (?:him|her|them)[?!.]*$/i.test(text);
   const previousPerson = relevantLookups.length === 1 && relevantLookups[0].name === "get_team_hours" &&
     relevantLookups[0].args.user ? relevantLookups[0] : null;
+  const clarifiedIdleSites = !explicitSource.length ? idleSiteClarification(text, latest, ctx.today) : undefined;
   const date = requestedWindow(text, ctx.today);
+  const tillerMonth = tillerMonthWindow(text, ctx.today);
   const timeContext = explicitSource.includes("get_team_hours") ||
     (!explicitSource.length && relevantLookups.some(item => item.name === "get_team_hours"));
   const dateMention = date != null || mentionsDate.test(text) || localizedDate.test(text);
@@ -275,10 +348,24 @@ export async function handle(req: Request, env: Env = Deno.env, http: typeof fet
     ...(/\bdoor\s?loop\b/i.test(text) ? { app: "DoorLoop" } : {}),
   };
 
-  if (timeContext && ambiguousDate(text)) {
+  const asksForTiller = explicitSource.includes(tillerTool.name);
+  if (!tiller && asksForTiller) {
+    reply = say`Tiller is unavailable for this account.`;
+  } else if ((timeContext || asksForTiller) && ambiguousDate(text)) {
     reply = say`Which date did you mean? Please spell out the month or use year-month-day.`;
+  } else if (clarifiedIdleSites) {
+    chosen = [clarifiedIdleSites];
   } else if (allCancelled.test(text)) {
     chosen = [{ name: "list_deals", args: { filter: "cancelled" } }];
+  } else if (tiller && previousTiller && expenseMode && !explicitSource.length && sameExpenseScope.test(text)) {
+    chosen = [{ name: tillerTool.name, args: { ...previousTiller.args, mode: expenseMode } }];
+  } else if (replyListQuestion.test(text)) {
+    chosen = [{ name: emailTool, args: { mode: verifiedMode } }];
+  } else if (replyFollowUp && (wantsReplySummary || replyPosition || (previousReplies.args.position && replyReference.test(text)))) {
+    const { detail: _previousDetail, ...args } = previousReplies.args;
+    if (replyPosition) args.position = replyPosition;
+    if (wantsReplySummary) args.detail = "summary";
+    chosen = [{ ...previousReplies, args }];
   } else if (unclearPerson) {
     if (previousPerson) chosen = [previousPerson];
     else reply = say`Who do you mean? Please give me their name.`;
@@ -295,7 +382,9 @@ export async function handle(req: Request, env: Env = Deno.env, http: typeof fet
         messages: [
           { role: "system", content: SYSTEM + ` Business date: ${ctx.today}. Business timezone: ${ctx.timezone}.` },
           ...(priorQuestions.length || historyLookups.length ? [{
-            role: "user", content: JSON.stringify({ context_only: { prior_questions: priorQuestions, prior_lookup_criteria: historyLookups } }),
+            role: "user", content: JSON.stringify({ context_only: {
+              prior_questions: priorQuestions, prior_lookup_criteria: historyLookups.map(({ name, args }) => ({ name, args })),
+            } }),
           }] : []),
           { role: "user", content: text },
         ],
@@ -334,7 +423,9 @@ export async function handle(req: Request, env: Env = Deno.env, http: typeof fet
     // The common report lookups can still respond if the model is unavailable.
   }
   if (!chosen.length && !reply && !clarification) {
-    if (asksForApps && (namedMary || previousTime?.args.user || !hasDateRequest)) {
+    if (asksForTiller) {
+      reply = say`Would you like Tiller account balances or transactions for a particular date?`;
+    } else if (asksForApps && (namedMary || previousTime?.args.user || !hasDateRequest)) {
       const user = namedMary ?? (isFollowUp ? previousTime?.args.user : undefined);
       chosen = [{ name: "get_team_hours", args: { ...appArgs, ...(user ? { user } : {}) } }];
     } else if (hasDateRequest && date && /\bteam (?:hours|work|track|log)|\bhours did the team\b/i.test(text)) {
@@ -349,6 +440,29 @@ export async function handle(req: Request, env: Env = Deno.env, http: typeof fet
   }
   const priorTime = historyLookups.find(item => item.name === "get_team_hours" && item.args.date);
   chosen = chosen.filter(item => {
+    if (item.name === emailTool) {
+      if (replyFollowUp) {
+        item.args.mode = verifiedMode;
+        item.reportId = previousReplies.reportId;
+      }
+      if (item.args.mode === verifiedMode && !item.reportId && ctx.report) item.reportId = ctx.report.id;
+      return true;
+    }
+    if (item.name === tillerTool.name) {
+      if (!tiller) return false;
+      if (expenseMode) item.args.mode = expenseMode;
+      const tillerDate = date ?? (tillerMonth && item.args.mode === "balances" ? { date: tillerMonth.through } : tillerMonth);
+      if (tillerDate) {
+        item.args.date = tillerDate.date;
+        if (tillerDate.through) item.args.through = tillerDate.through;
+        else delete item.args.through;
+      }
+      if (dateMention && !item.args.date) {
+        reply = say`Which date or date range should I check in Tiller?`;
+        return false;
+      }
+      return true;
+    }
     if (item.name !== "get_team_hours") return true;
     if (asksForApps) Object.assign(item.args, appArgs);
     if (!item.args.user && namedMary) item.args.user = namedMary;
@@ -369,7 +483,11 @@ export async function handle(req: Request, env: Env = Deno.env, http: typeof fet
   });
 
   await loadTimeHistory(http, url, apikey, auth, chosen, ctx);
-  const results = chosen.map(item => runTool(item.name, item.args, ctx));
+  const pinnedReportId = replyFollowUp ? chosen.find(item => item.name === emailTool)?.reportId : undefined;
+  const replyCtx = pinnedReportId ? await loadReplyReport(http, url, apikey, auth, ctx, pinnedReportId) : ctx;
+  const results = await Promise.all(chosen.map(item => item.name === tillerTool.name && tiller
+    ? readTiller(http, tiller, item.args, ctx.today)
+    : runTool(item.name, item.args, item.name === emailTool ? replyCtx : ctx)));
   const replies = [...new Map(results.map(result => {
     const message = describeResult(result);
     return [JSON.stringify(message), message];
@@ -387,7 +505,7 @@ export async function handle(req: Request, env: Env = Deno.env, http: typeof fet
     suggestions: [...new Set(results.flatMap((r) => r.suggestions))].slice(0, 3),
     context_tools: chosen,
     data_mode: ctx.report?.data_mode ?? null,
-    as_of: ctx.report?.generated_at ?? null,
+    as_of: replyCtx.report?.generated_at ?? null,
   });
 }
 

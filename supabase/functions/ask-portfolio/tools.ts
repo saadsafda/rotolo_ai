@@ -306,9 +306,80 @@ function dealDetails(ctx: Ctx, args: { query: string }): ToolResult {
   };
 }
 
-function emailEvidence(ctx: Ctx, args: { query?: string }): ToolResult {
+function summarizeAttorneyExcerpt(excerpt: string): Reply {
+  const text = excerpt
+    .replace(/\[image:[^\]]*\]/gi, "")
+    .replace(/^\s*(?:hi|hello|dear|good morning|good afternoon)\b[^,\r\n]{0,50}(?:,|\r?\n)/i, "")
+    .split(/\n\s*(?:--|thanks|thank you|regards|best)[,.]?[ \t]*(?:\r?\n|$)/i)[0]
+    .replace(/\s+/g, " ").trim();
+  if (!text) return say`I found the verified reply, but it has no readable text saved to summarize.`;
+
+  // Extract the leading points locally. Email text stays a display value, including during translation.
+  const points = Array.from(new Intl.Segmenter("en", { granularity: "sentence" }).segment(text))
+    .slice(0, 2).map(part => part.segment.trim()).join(" ");
+  const question = /\?$/.test(points) || /^(?:why|how|when|where|what) (?:can|could|should|do|did|is|was|can't|cant)\b/i.test(points);
+  const summary = question ? say`The attorney asked, “${points}”` : say`The key part of the attorney’s reply was “${points}”`;
+  return excerpt.length >= 320
+    ? combine(summary, say` This is based on the saved excerpt.`)
+    : summary;
+}
+
+function verifiedAttorneyReplies(ctx: Ctx, email: Section, args: { query?: string; position?: string; detail?: string }): ToolResult {
+  const fub = section(ctx, "fub_deals");
+  if (!fub) return unavailable("The deal details for Gmail attorney replies");
+  const deals = new Map<number, string>((fub.payload.deals ?? []).map((deal: any) => [deal.deal_id, deal.property]));
+  const messages = new Map<string, any>((email.payload.items ?? []).map((message: any) => [message.message_id, message]));
+  const verified = (email.payload.deal_status ?? []).filter((deal: any) => deal.status === "ATTORNEY_REPLY_VERIFIED");
+  const replies: { sender: string; property: string; dealId: number; date: number; excerpt: string }[] = [];
+  for (const deal of verified) {
+    const property = deals.get(deal.deal_id);
+    const message = messages.get(deal.verified_reply_message_id);
+    const date = Date.parse(message?.date ?? "");
+    if (!property || !message?.from || message.kind !== "ATTORNEY_MESSAGE" ||
+      message.mapping !== "UNIQUE_PROPERTY_DEAL" || message.deal_id !== deal.deal_id || !Number.isFinite(date)) continue;
+    replies.push({ sender: message.from, property, dealId: deal.deal_id, date,
+      excerpt: typeof message.excerpt === "string" ? message.excerpt.slice(0, 320) : "" });
+  }
+  replies.sort((a, b) => b.date - a.date || a.dealId - b.dealId);
+  const matching = args.query ? replies.filter(row =>
+    String(row.dealId) === args.query?.trim() || matches([row.property, row.sender], args.query!)) : replies;
+  const position = args.position && /^[1-9]\d*$/.test(args.position) ? Number(args.position) : null;
+  const rows = position == null ? matching : matching.slice(position - 1, position);
+  if (args.detail === "summary") {
+    return {
+      reply: rows.length === 1 ? summarizeAttorneyExcerpt(rows[0].excerpt)
+        : rows.length > 1 ? say`Which deal’s reply would you like me to summarize?`
+        : say`I couldn’t find a verified reply to summarize for that deal.`,
+      data: { count: rows.length }, blocks: [], amounts: [], suggestions: [],
+      sources: rows.length === 1 ? [{ kind: "email", title: "Harry’s verified Gmail reply", subtitle: "Saved message excerpt" }] : [],
+    };
+  }
+  const format = new Intl.DateTimeFormat("en-US", { timeZone: ctx.timezone, month: "short", day: "numeric", year: "numeric" });
+  const complete = email.status === "complete" && email.coverage?.next_page_pending !== true;
+  const ambiguous = args.query != null && position == null && matching.length > 1;
+  const reply = !rows.length ? say`I found no verified attorney reply matching that request in Harry’s saved Gmail report.`
+    : ambiguous ? say`More than one verified reply matches. Which deal do you mean?`
+    : rows.length === 1 ? say`${rows[0].sender} replied about ${rows[0].property} on ${format.format(rows[0].date)}.`
+    : say`Harry’s Gmail report found verified attorney replies for ${rows.length} deals in its 90-day search. Here they are, most recent first.`;
+  return {
+    reply: combine(reply, {
+      template: (verified.length > replies.length ? " Some verified replies are missing a usable sender, date, or unique deal match." : "") +
+        (complete ? "" : " Gmail coverage was incomplete for this report."),
+      slots: [],
+    }),
+    data: { count: rows.length },
+    blocks: rows.length ? [{ type: "list", title: "Verified attorney replies · Harry’s Gmail", items: rows.map(row => ({
+      title: row.property, subtitle: row.sender, trailing: format.format(row.date), route: "/more/deals/" + row.dealId,
+    })) }] : [],
+    sources: [reportSource(ctx, email, "email", "Harry’s verified attorney replies", "Gmail")],
+    amounts: [], suggestions: rows.length > 1 ? ["Who sent the most recent of those replies, and when?"] : [],
+  };
+}
+
+function emailEvidence(ctx: Ctx, args: { query?: string; mode?: string; position?: string; detail?: string }): ToolResult {
   const email = section(ctx, "email_evidence");
   if (!email || email.payload?.mailbox_verified !== true) return unavailable("Verified Gmail attorney evidence");
+  if (args.mode === "verified_replies") return verifiedAttorneyReplies(ctx, email, args);
   if (args.query) {
     const matchesQuery = (row: any) => matches([row.subject, row.from, row.excerpt], args.query!);
     const rows = (email.payload.items ?? []).filter(matchesQuery).sort((a: any, b: any) => String(b.date).localeCompare(String(a.date)));
@@ -574,8 +645,13 @@ export const TOOL_SPECS = [
       date: { type: "string", description: "Requested work date or first day of the requested period in YYYY-MM-DD" },
       through: { type: "string", description: "Last inclusive work date in YYYY-MM-DD, for a period only" },
     }, additionalProperties: false } },
-  { name: "get_email_evidence", description: "Harry's Gmail attorney correspondence, excerpts and verified replies in the latest saved report. Give a sender name, subject or keyword as query for message details. Use get_deal for correspondence about a named property.",
-    parameters: { type: "object", properties: { query: { type: "string" } }, additionalProperties: false } },
+  { name: "get_email_evidence", description: "Harry's Gmail attorney correspondence from the saved 90-day report. Use verified_replies to identify which attorneys replied, the deal and date, including follow-ups about those replies. Omit mode for Gmail coverage or general message search.",
+    parameters: { type: "object", properties: {
+      mode: { type: "string", enum: ["verified_replies"] },
+      query: { type: "string", description: "For verified replies, the requested property, deal ID or sender. Otherwise a sender, subject or keyword." },
+      position: { type: "string", description: "For verified replies, a one-based position in newest-first order, e.g. '1' for the most recent. Omit to list matches." },
+      detail: { type: "string", enum: ["summary"], description: "Use with verified_replies when the user asks what a selected reply said or wants it summarized." },
+    }, additionalProperties: false } },
   { name: "list_outside_payments", description: "Outside payment requests submitted in the app (Zelle, check, cash…).",
     parameters: { type: "object", properties: { status: { type: "string", enum: ["needs_action", "all"] } }, additionalProperties: false } },
   { name: "get_report_status", description: "Which data sources are in the latest report, when they were collected and any gaps.",

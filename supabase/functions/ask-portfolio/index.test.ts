@@ -14,7 +14,7 @@ const ask = (text: string, auth = "Bearer user-jwt") =>
     body: JSON.stringify({ messages: [{ role: "user", text }] }) });
 
 /// Capture the model request and all caller-scoped reads.
-function fakeHttp(openaiSteps: any[], seen: { openai: any[]; restAuth: string[] }, opts: { authOk?: boolean; sections?: any[]; history?: any[]; historyQueries?: string[] } = {}) {
+function fakeHttp(openaiSteps: any[], seen: { openai: any[]; restAuth: string[] }, opts: { authOk?: boolean; sections?: any[]; history?: any[]; historyQueries?: string[]; reportId?: string; replyReports?: any[] } = {}) {
   let step = 0;
   return (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
@@ -32,7 +32,8 @@ function fakeHttp(openaiSteps: any[], seen: { openai: any[]; restAuth: string[] 
           assert(params.get("report_sections.data_mode") === "eq.live", "only live Time Doctor sections");
           return Response.json(opts.history ?? []);
         }
-        return Response.json([{ ...report, report_sections: opts.sections ?? report.report_sections }]);
+        if (params.has("id")) return Response.json((opts.replyReports ?? []).filter(r => params.get("id") === "eq." + r.id));
+        return Response.json([{ ...report, id: opts.reportId ?? report.id, report_sections: opts.sections ?? report.report_sections }]);
       }
       return Response.json([]);
     }
@@ -44,6 +45,66 @@ function fakeHttp(openaiSteps: any[], seen: { openai: any[]; restAuth: string[] 
   }) as typeof fetch;
 }
 const call = (name: string, args: unknown = {}) => ({ role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } }] });
+
+Deno.test("attorney replies list verified senders and dates, and follow-ups keep the original report", async () => {
+  const seen = { openai: [] as any[], restAuth: [] as string[] };
+  const originalId = "00000000-0000-4000-8000-000000000001";
+  const sections = [
+    { source: "fub_deals", status: "complete", payload: { deals: [
+      { deal_id: 11, property: "Oak Street" }, { deal_id: 12, property: "Pine Road" },
+    ] } },
+    { source: "email_evidence", status: "complete", payload: { mailbox_verified: true, deal_status: [
+      { deal_id: 11, status: "ATTORNEY_REPLY_VERIFIED", verified_reply_message_id: "old" },
+      { deal_id: 12, status: "ATTORNEY_REPLY_VERIFIED", verified_reply_message_id: "recent" },
+    ], items: [
+      { message_id: "old", deal_id: 11, mapping: "UNIQUE_PROPERTY_DEAL", kind: "ATTORNEY_MESSAGE", from: "older@example.test", date: "2026-11-15T22:00:00Z",
+        excerpt: "Hi team,\nCould we reschedule the inspection for Tuesday?\n\n[image: fixture-logo]\nRegards,\nAttorney" },
+      { message_id: "recent", deal_id: 12, mapping: "UNIQUE_PROPERTY_DEAL", kind: "ATTORNEY_MESSAGE", from: "recent@example.test", date: "2026-11-28T02:00:00Z",
+        excerpt: "[image: fixture-logo]" },
+      { message_id: "unverified", deal_id: 11, mapping: "UNIQUE_PROPERTY_DEAL", kind: "ATTORNEY_MESSAGE", from: "unverified@example.test", date: "2026-11-30T23:00:00Z" },
+    ] } },
+  ];
+  const question = "Which attorneys replied in the last 90 days?";
+  const first = await (await handle(ask(question), env(), fakeHttp([], seen, { sections, reportId: originalId }))).json();
+  assert(first.blocks[0].items.length === 2, "only verified replies are shown");
+  assert(first.blocks[0].items[0].title === "Pine Road" && first.blocks[0].items[0].subtitle === "recent@example.test" &&
+    first.blocks[0].items[0].trailing === "Nov 27, 2026", "newest reply shows the deal, sender and date in the business timezone");
+  assert(first.context_tools[0].reportId === originalId, "the reply lookup remembers its report");
+  const followUp = () => new Request("https://fn.test/ask-portfolio", {
+    method: "POST", headers: { authorization: "Bearer user-jwt" }, body: JSON.stringify({ messages: [
+      { role: "user", text: question }, { role: "assistant", text: first.answer, context_tools: first.context_tools },
+      { role: "user", text: "For the deal with the most recent of those replies, who was it and when did they respond?" },
+    ] }),
+  });
+  const pinned = { ...report, id: originalId, report_sections: sections };
+  const second = await (await handle(followUp(), env(), fakeHttp([], seen, { sections: [], replyReports: [pinned] }))).json();
+  assert(second.answer === "recent@example.test replied about Pine Road on Nov 27, 2026.", "follow-up selects the reply from the original report");
+  assert(second.blocks[0].items.length === 1 && second.context_tools[0].reportId === originalId, "only the requested deal is shown");
+  const denied = await (await handle(followUp(), env(), fakeHttp([], seen, { sections, replyReports: [] }))).json();
+  assert(denied.blocks.length === 0 && denied.answer.includes("not available"), "an unreadable historical report does not fall back to a different report");
+
+  const askSummary = (context: any[], incoming = "what did he say in that reply?") => new Request("https://fn.test/ask-portfolio", {
+    method: "POST", headers: { authorization: "Bearer user-jwt" }, body: JSON.stringify({ messages: [
+      { role: "user", text: "what about the other deal?" },
+      { role: "assistant", text: "The selected attorney reply details", context_tools: context },
+      { role: "user", text: incoming },
+    ] }),
+  });
+  const historical = fakeHttp([], seen, { sections: [], replyReports: [pinned] });
+  const previousLookup = { ...second.context_tools[0], args: { mode: "verified_replies", position: "2" } };
+  const summary = await (await handle(askSummary([previousLookup]), env(), historical)).json();
+  assert(summary.answer === "The attorney asked, “Could we reschedule the inspection for Tuesday?”", "recovers and summarizes the selected message across a report refresh");
+  assert(summary.blocks.length === 0 && summary.sources.every((source: any) => !source.route), "summary appears directly in the chat without a report link");
+  assert(summary.context_tools[0].args.position === "2" && summary.context_tools[0].reportId === originalId, "summary keeps the selected message context");
+  const missing = await (await handle(askSummary(second.context_tools), env(), historical)).json();
+  assert(missing.answer.includes("no readable text"), "a reply with only an image cannot yield a summary");
+  const ambiguous = await (await handle(askSummary(first.context_tools), env(), historical)).json();
+  assert(ambiguous.answer.startsWith("Which deal’s reply"), "multiple replies require the user to choose");
+  const dateOnly = await (await handle(askSummary(summary.context_tools, "when did they respond?"), env(), historical)).json();
+  assert(dateOnly.answer === "older@example.test replied about Oak Street on Nov 15, 2026.", "later metadata question does not inherit the summary request");
+  assert(seen.restAuth.every(header => header === "Bearer user-jwt"), "historical lookups use the caller’s credentials");
+  assert(seen.openai.length === 0, "plain-English reply details and summaries are handled locally");
+});
 
 function afterTimeDoctor(text: string) {
   return new Request("https://fn.test/ask-portfolio", {
@@ -380,4 +441,50 @@ Deno.test("Time Doctor details distinguish idle sites from tracked hours in Door
   assert(second.answer.includes("example.com") && second.answer.includes("5 min") && second.answer.includes("2026-11-25"),
     "idle follow-up uses original staff and date");
   assert(second.answer.includes("exact idle timestamps"), "does not infer an idle timestamp or physical location");
+});
+
+Deno.test("a person and date answer the pending idle-site question without asking for the metric again", async () => {
+  const snapshot = timeSnapshot("2026-11-25", 8);
+  const time = snapshot.report_sections[0];
+  time.payload.users = [{ user_id: "mary", name: "Mary Dalipe", tracked_sec: 28_800 }];
+  time.payload.web_app_usage = [{ user_id: "mary", status: "complete", rows: [
+    { name: "example.com", tracked_sec: 3000, active_sec: 2700, idle_sec: 300 },
+  ] }];
+  const seen = { openai: [] as any[], restAuth: [] as string[] };
+  const initial = "which site idel time track?";
+  const question = "Which team member and date or date range should I check for idle time by site?";
+  const http = fakeHttp([call("clarify_request", { question })], seen, { sections: [time], history: [snapshot] });
+  const first = await (await handle(ask(initial), env(), http)).json();
+  assert(first.answer === question, "asks for the missing details");
+  const history = [
+    { role: "user", text: initial },
+    { role: "assistant", text: first.answer, context_tools: first.context_tools },
+  ];
+  for (const text of ["Mary, November 25, 2026.", "Mary on 2026-11-25", "Mary Dalipe 2026-11-25"]) {
+    const next = await (await handle(historyRequest([...history, { role: "user", text }]), env(), http)).json();
+    assert(next.answer.includes("Mary Dalipe") && next.answer.includes("2026-11-25") && next.answer.includes("example.com"),
+      "returns the requested person's site totals for the date");
+    assert(next.context_tools[0].args.metric === "idle_by_app", "retains the original metric");
+  }
+  const switched = await (await handle(historyRequest([
+    ...history, { role: "user", text: "Show open deals" },
+  ]), env(), http)).json();
+  assert(switched.context_tools[0].name === "list_deals", "a new topic is handled independently");
+  assert(seen.openai.length === 2, "the detail-only replies do not need model routing");
+});
+
+Deno.test("Tiller is hidden and unreadable for an account without the configured identity", async () => {
+  const seen = { openai: [] as any[], restAuth: [] as string[] };
+  const http = fakeHttp([], seen);
+  const config = env({ TILLER_ASSISTANT_USER_ID: "authorized-user", TILLER_SHEET_ID: "private-sheet", TILLER_GOOGLE_SERVICE_ACCOUNT: "private-credential" });
+  const result = await (await handle(ask("Show my Tiller balances"), config, http)).json();
+  assert(result.answer === "Tiller is unavailable for this account." && result.blocks.length === 0, "no financial data is read");
+  const statusRequest = () => new Request("https://fn.test/ask-portfolio", {
+    method: "POST", headers: { authorization: "Bearer user-jwt" }, body: JSON.stringify({ action: "tiller_status" }),
+  });
+  const status = await (await handle(statusRequest(), config, http)).json();
+  assert(status.status === "restricted" && status.last_data_date === null, "status returns no feed details to another user");
+  const unconfigured = await (await handle(statusRequest(), env({ OPENAI_API_KEY: "" }), http)).json();
+  assert(unconfigured.status === "not_configured", "the status check does not need OpenAI");
+  assert(seen.openai.length === 0, "neither Tiller configuration nor financial data is forwarded");
 });

@@ -15,6 +15,7 @@ import '../models/json.dart';
 import '../models/payment.dart';
 import '../models/report.dart';
 import '../models/sync_run.dart';
+import '../models/tiller_connection.dart';
 import 'ops_repository.dart';
 
 /// Live backend. The app holds only the publishable key; what each user can read
@@ -481,6 +482,12 @@ class SupabaseOpsRepository implements OpsRepository {
           }).eq('id', chat.id).eq('version', version).select(columns).maybeSingle();
     if (row == null) throw const AssistantFailure('This chat changed on another device. Reopen it from Chat history to continue.');
     return SavedChat.fromJson(row);
+  }
+
+  @override
+  Future<TillerConnection> checkTillerConnection() async {
+    final response = await _db.functions.invoke('ask-portfolio', body: {'action': 'tiller_status'});
+    return TillerConnection.fromJson(asMap(response.data));
   }
 
   @override

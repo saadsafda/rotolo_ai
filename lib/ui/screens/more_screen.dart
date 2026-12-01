@@ -49,7 +49,8 @@ class MoreScreen extends ConsumerWidget {
         (
           Icons.hub_outlined,
           'Connections',
-          attentionSources == 0 ? 'All sources connected' : '$attentionSources source${attentionSources == 1 ? '' : 's'} need attention',
+          attentionSources == 0 ? 'View integration status'
+              : '$attentionSources report ${attentionSources == 1 ? 'source needs' : 'sources need'} attention',
           '/more/integrations'
         ),
       (Icons.settings_outlined, 'Settings', 'Profile, timezone, appearance', '/more/settings'),

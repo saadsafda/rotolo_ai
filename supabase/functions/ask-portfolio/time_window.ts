@@ -24,13 +24,15 @@ const monthNames = "january february march april may june july august september 
 const monthPattern = monthNames.map(name => `${name.slice(0, 3)}(?:${name.slice(3)})?`).join("|");
 const englishDate = new RegExp(`\\b(?:(${monthPattern})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?[,]?\\s+(\\d{4})|(\\d{1,2})(?:st|nd|rd|th)?\\s+(${monthPattern})\\.?[,]?\\s+(\\d{4}))\\b`, "gi");
 
-export function requestedWindow(text: string, today: string): TimeWindow | undefined {
+export function requestedWindow(text: string, today: string, exact = false): TimeWindow | undefined {
   const offsets: Record<string, number> = { today: 0, yesterday: -1, tomorrow: 1, "day before yesterday": -2 };
   // A comparison or a range may mention more than one day. Leave its meaning to the router.
   const relative = [...text.matchAll(/\b(day before yesterday|today|yesterday|tomorrow)\b/gi)];
   const iso = text.match(/\b\d{4}-\d{2}-\d{2}\b/g) ?? [];
   const written = [...text.matchAll(englishDate)];
-  if (relative.length + iso.length + written.length === 1 &&
+  const reference = relative[0]?.[0] ?? iso[0] ?? written[0]?.[0];
+  if ((!exact || reference?.toLowerCase() === text.toLowerCase()) &&
+    relative.length + iso.length + written.length === 1 &&
     !/\b(?:since|until|before|after|between|starting|through)\b/i.test(text.replace(/day before yesterday/gi, ""))) {
     if (iso[0]) return { date: iso[0] };
     if (relative.length) return { date: shift(today, offsets[relative[0][0].toLowerCase()]) };
@@ -39,7 +41,7 @@ export function requestedWindow(text: string, today: string): TimeWindow | undef
     return { date: `${year ?? otherYear}-${String(index + 1).padStart(2, "0")}-${(day ?? otherDay).padStart(2, "0")}` };
   }
   const week = text.match(/\b(last|this) week\b/i)?.[1]?.toLowerCase();
-  if (week && !relative.length && !iso.length && !written.length) {
+  if (week && (!exact || /^(last|this) week$/i.test(text)) && !relative.length && !iso.length && !written.length) {
     const dayOfWeek = new Date(today + "T00:00:00Z").getUTCDay();
     const monday = shift(today, -((dayOfWeek + 6) % 7));
     return week === "last" ? { date: shift(monday, -7), through: shift(monday, -1) } : { date: monday, through: today };

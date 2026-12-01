@@ -8,6 +8,7 @@ import '../models/app_user.dart';
 import '../models/payment.dart';
 import '../models/report.dart';
 import '../models/sync_run.dart';
+import '../models/tiller_connection.dart';
 
 /// Fixture text, loaded from assets in `main` and overridden into the scope.
 final fixtureJsonProvider = Provider<String>((ref) => throw UnimplementedError('Override fixtureJsonProvider'));
@@ -58,6 +59,11 @@ final reportsProvider = FutureProvider<List<ReportSummary>>((ref) {
   ref.watch(sessionProvider);
   ref.watch(dataVersionProvider);
   return ref.watch(repositoryProvider).listReports();
+});
+
+final tillerConnectionProvider = FutureProvider.autoDispose<TillerConnection>((ref) {
+  ref.watch(sessionProvider);
+  return ref.watch(repositoryProvider).checkTillerConnection();
 });
 
 final reportProvider = FutureProvider.family<Report, String>((ref, id) {

@@ -7,6 +7,7 @@ import '../models/assistant_email.dart';
 import '../models/payment.dart';
 import '../models/report.dart';
 import '../models/sync_run.dart';
+import '../models/tiller_connection.dart';
 
 /// App-facing backend. The synthetic implementation mirrors the Supabase rules
 /// (RLS, RPC checks, payment state machine) so the UI behaves identically once
@@ -36,6 +37,8 @@ abstract class OpsRepository {
 
   /// Sections the current user may not read are omitted (RLS in the real backend).
   Future<Report> getReport(String id);
+
+  Future<TillerConnection> checkTillerConnection();
 
   /// Starts a refresh. Throws [StateError] if a run is already active.
   Stream<SyncRun> refresh({required String mode});
