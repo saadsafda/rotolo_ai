@@ -9,7 +9,7 @@ function encode(value: string | Uint8Array): string {
   return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-async function accessToken(serviceAccount: string): Promise<string> {
+async function accessToken(http: typeof fetch, serviceAccount: string): Promise<string> {
   const account = JSON.parse(serviceAccount);
   if (account.project_id !== firebaseProject) throw new Error("Unexpected Firebase project");
   const privateKey = Uint8Array.from(
@@ -25,7 +25,7 @@ async function accessToken(serviceAccount: string): Promise<string> {
     encode(JSON.stringify({iss: account.client_email, scope, aud: tokenEndpoint, iat: now, exp: now + 600})),
   ].join(".");
   const signature = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(assertion));
-  const response = await fetch(tokenEndpoint, {
+  const response = await http(tokenEndpoint, {
     method: "POST",
     body: new URLSearchParams({
       grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
@@ -37,10 +37,12 @@ async function accessToken(serviceAccount: string): Promise<string> {
   return (await response.json()).access_token;
 }
 
-async function reportMetadata(url: string, serviceRole: string, reportId: string) {
+async function reportMetadata(http: typeof fetch, url: string, serviceRole: string, reportId: string) {
   try {
-    const params = new URLSearchParams({ select: "business_date,status", id: "eq." + reportId, data_mode: "eq.live", limit: "1" });
-    const response = await fetch(url + "/rest/v1/reports?" + params, {
+    const params = new URLSearchParams({
+      select: "business_date,status,report_sections(status)", id: "eq." + reportId, data_mode: "eq.live", limit: "1",
+    });
+    const response = await http(url + "/rest/v1/reports?" + params, {
       headers: { apikey: serviceRole, authorization: "Bearer " + serviceRole },
       signal: AbortSignal.timeout(3000),
     });
@@ -53,7 +55,7 @@ async function reportMetadata(url: string, serviceRole: string, reportId: string
   }
 }
 
-Deno.serve(async (request) => {
+export async function handleReportPush(request: Request, env: Pick<typeof Deno.env, "get"> = Deno.env, http: typeof fetch = fetch) {
   if (request.method !== "POST") return new Response(null, {status: 405});
   const secret = request.headers.get("x-ingest-secret");
   if (!secret || secret.length < 32) return new Response(null, {status: 401});
@@ -63,14 +65,14 @@ Deno.serve(async (request) => {
     if (typeof report_id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(report_id)) {
       return new Response(null, {status: 400});
     }
-    const account = Deno.env.get("ROTOLO_FCM_SERVICE_ACCOUNT");
-    const url = Deno.env.get("SUPABASE_URL");
-    const serviceRole = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    const account = env.get("ROTOLO_FCM_SERVICE_ACCOUNT");
+    const url = env.get("SUPABASE_URL");
+    const serviceRole = env.get("SUPABASE_SERVICE_ROLE_KEY");
     if (!account || !url || !serviceRole) return new Response(null, {status: 503});
 
     // The database checks the shared worker secret and claims only eligible
     // live reports. Push copy uses only report metadata suitable for the lock screen.
-    const response = await fetch(url + "/rest/v1/rpc/n8n_claim_report_push", {
+    const response = await http(url + "/rest/v1/rpc/n8n_claim_report_push", {
       method: "POST",
       headers: {"content-type": "application/json", apikey: serviceRole, authorization: "Bearer " + serviceRole, "x-ingest-secret": secret},
       body: JSON.stringify({p_report_id: report_id}),
@@ -80,7 +82,7 @@ Deno.serve(async (request) => {
     const recipients: {token: string}[] = await response.json();
     if (!recipients.length) return Response.json({accepted: 0, rejected: 0});
 
-    const [firebaseToken, metadata] = await Promise.all([accessToken(account), reportMetadata(url, serviceRole, report_id)]);
+    const [firebaseToken, metadata] = await Promise.all([accessToken(http, account), reportMetadata(http, url, serviceRole, report_id)]);
     const authorization = "Bearer " + firebaseToken;
     const notification = reportPushCopy(metadata);
     let accepted = 0;
@@ -88,7 +90,7 @@ Deno.serve(async (request) => {
     const failureCodes: Record<string, number> = {};
     for (let start = 0; start < recipients.length; start += 16) {
       const batch = await Promise.allSettled(recipients.slice(start, start + 16).map(({token}) =>
-        fetch("https://fcm.googleapis.com/v1/projects/" + firebaseProject + "/messages:send", {
+        http("https://fcm.googleapis.com/v1/projects/" + firebaseProject + "/messages:send", {
           method: "POST",
           headers: {authorization, "content-type": "application/json"},
           body: JSON.stringify({message: {
@@ -123,4 +125,6 @@ Deno.serve(async (request) => {
   } catch (_) {
     return new Response("Report notification delivery failed", {status: 502});
   }
-});
+}
+
+if (import.meta.main) Deno.serve(request => handleReportPush(request));
