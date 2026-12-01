@@ -412,7 +412,8 @@ class AppNotification {
     required this.icon,
     required this.tone,
     required this.title,
-    required this.body,
+    required this.reason,
+    required this.summary,
     required this.at,
     required this.route,
   });
@@ -421,9 +422,66 @@ class AppNotification {
   final IconData icon;
   final Tone tone;
   final String title;
-  final String body;
+  final String reason;
+  final String summary;
   final DateTime at;
   final String route;
+}
+
+/// Compact report digest for lists and notification previews.
+String reportLine(Report r) {
+  final parts = <String>[];
+  final deals = r[SectionSource.fubDeals];
+  if (deals != null && deals.isAvailable) parts.add('${DealsPayload(deals.payload).count('open') ?? '?'} open deals');
+  final rent = r[SectionSource.doorloopRent];
+  if (rent != null && rent.isAvailable) {
+    final review = RentPayload(rent.payload).leases.map(LeaseView.new).where((l) => l.needsReview).length;
+    parts.add('$review leases to review');
+  }
+  final tasks = r[SectionSource.doorloopTasks];
+  if (tasks != null && tasks.isAvailable) {
+    parts.add('${TasksPayload(tasks.payload).tasks.where((t) => t.isOverdue && !t.completionClaimed).length} tasks overdue');
+  }
+  final gaps = [
+    for (final s in r.sections.values)
+      if (s.status != 'complete') '${SourceHealth(s, false).name} ${s.status == 'unavailable' ? 'unavailable' : 'partial'}',
+  ];
+  final head = parts.isEmpty ? '' : '${parts.join(' · ')}. ';
+  return gaps.isEmpty ? '${head}All sources complete.' : '$head${gaps.join(', ')}.';
+}
+
+String _reportNotificationSummary(Report report, AppUser user) {
+  final sections = {for (final s in report.sections.values) if (user.canRead(s.source)) s.source: s};
+  if (sections.isEmpty) return 'There are no report sections available to your account.';
+  final ai = sections[SectionSource.aiSummary];
+  // The report-wide summary can refer to several sources. Use figures from
+  // visible sections when the viewer has narrower access.
+  if (ai != null && ai.isAvailable && SectionSource.values.every(user.canRead)) {
+    final summary = AiSummary(ai.payload);
+    final text = summary.text?.trim();
+    if (summary.status == 'ok' && text != null && text.isNotEmpty) {
+      final sentences = text.split(RegExp(r'(?<=[.!?])\s+'));
+      final preview = sentences.take(2).join(' ');
+      return preview.length <= 150 ? preview : sentences.first;
+    }
+  }
+  return reportLine(Report(summary: report.summary, sections: sections, isLatest: report.isLatest));
+}
+
+String _paymentNotificationReason(PaymentSubmission p) {
+  final latestEvent = p.events.lastOrNull;
+  final decision = p.status == PaymentStatus.approved || p.status == PaymentStatus.rejected ? p.decisionReason : null;
+  final reason = ((latestEvent?.to == p.status ? latestEvent?.reason : null) ?? decision)?.trim();
+  if (reason != null && reason.isNotEmpty) return reason;
+  return switch (p.status) {
+    PaymentStatus.submitted => 'Your payment was submitted for review.',
+    PaymentStatus.underReview => 'A reviewer started checking your payment.',
+    PaymentStatus.approved => 'A reviewer approved your payment.',
+    PaymentStatus.rejected => 'A reviewer declined your payment.',
+    PaymentStatus.posting => 'Rotolo started sending the payment to DoorLoop.',
+    PaymentStatus.posted => 'DoorLoop recorded the payment.',
+    PaymentStatus.failed => 'DoorLoop did not confirm the payment posting.',
+  };
 }
 
 List<AppNotification> buildNotifications(Snapshot s, {required AppUser user, required DateTime now, required String zone}) {
@@ -431,18 +489,20 @@ List<AppNotification> buildNotifications(Snapshot s, {required AppUser user, req
   final today = businessDay(now, zone);
 
   for (final r in s.reports) {
-    final gaps = [
-      for (final sec in r.sections.values)
-        if (sec.status != 'complete') '${SourceHealth(sec, false).name} ${sec.status}',
-    ];
-    final tag = r.summary.status == 'complete' ? '' : ' (${r.summary.status})';
+    final day = shortDate(r.summary.businessDate);
+    final (title, reason, tone) = switch (r.summary.status) {
+      'complete' => ('Daily report for $day is ready', 'The operations report finished collecting data.', Tone.ac),
+      'partial' => ('Daily report for $day is ready with gaps', 'Some sources returned incomplete data or were unavailable.', Tone.wa),
+      _ => ('Daily report for $day could not be generated', 'The report did not collect usable results.', Tone.er),
+    };
     out.add(AppNotification(
       id: 'rpt-${r.summary.id}',
       category: 'Reports',
       icon: Icons.summarize_outlined,
-      tone: r.summary.status == 'complete' ? Tone.ac : r.summary.status == 'failed' ? Tone.er : Tone.wa,
-      title: 'Daily report for ${shortDate(r.summary.businessDate)} is ready$tag',
-      body: gaps.isEmpty ? 'All sources complete.' : '${gaps.join(', ')}.',
+      tone: tone,
+      title: title,
+      reason: reason,
+      summary: _reportNotificationSummary(r, user),
       at: r.summary.generatedAt,
       route: '/reports/${r.summary.id}',
     ));
@@ -451,15 +511,19 @@ List<AppNotification> buildNotifications(Snapshot s, {required AppUser user, req
   final latest = s.latest;
   if (latest != null) {
     for (final sec in latest.sections.values) {
-      if (sec.status == 'complete') continue;
+      if (!user.canRead(sec.source) || sec.status == 'complete') continue;
       final name = SourceHealth(sec, false).name;
+      final warning = sec.warnings.where((w) => w.severity != 'info' && w.message.trim().isNotEmpty).firstOrNull;
+      final unavailable = sec.status == 'unavailable';
+      final day = shortDate(latest.summary.businessDate);
       out.add(AppNotification(
         id: 'sync-${latest.summary.id}-${sec.source.key}',
         category: 'Sync',
         icon: sec.status == 'unavailable' ? Icons.error_outline_rounded : Icons.sync_problem_rounded,
         tone: sec.status == 'unavailable' ? Tone.er : Tone.wa,
         title: sec.status == 'unavailable' ? '$name unavailable' : '$name sync incomplete',
-        body: sec.warnings.isEmpty ? 'Coverage is partial.' : sec.warnings.first.message,
+        reason: warning?.message ?? (unavailable ? 'Rotolo couldn’t collect data from this source.' : 'Rotolo received only part of the expected data.'),
+        summary: unavailable ? '$name results are missing from the $day report.' : 'The $day report includes the $name results that were collected.',
         at: sec.collectedAt ?? latest.summary.generatedAt,
         route: user.isOwnerOrAdmin ? '/more/integrations' : '/reports/${latest.summary.id}',
       ));
@@ -477,8 +541,9 @@ List<AppNotification> buildNotifications(Snapshot s, {required AppUser user, req
         category: 'Payments',
         icon: dup != null ? Icons.content_copy_rounded : Icons.outbox_rounded,
         tone: dup != null ? Tone.wa : Tone.ac,
-        title: dup != null ? 'Possible duplicate on ${displayId(p.id)}' : 'New outside payment ${displayId(p.id)}',
-        body: '$amt ${d.method.label} · ${paymentWhere(d)} · submitted by ${p.submittedByName}',
+        title: dup != null ? 'Possible duplicate on ${displayId(p.id)}' : 'Outside payment ${displayId(p.id)} needs review',
+        reason: dup?.why ?? (p.status == PaymentStatus.underReview ? 'A reviewer started checking this payment.' : 'A payment was submitted for approval.'),
+        summary: '$amt via ${d.method.label} for ${paymentWhere(d)}. Submitted by ${p.submittedByName}.',
         at: p.createdAt,
         route: '/payments/${p.id}',
       ));
@@ -489,8 +554,9 @@ List<AppNotification> buildNotifications(Snapshot s, {required AppUser user, req
         icon: paymentLook(p.status).icon,
         tone: paymentLook(p.status).tone,
         title: '${displayId(p.id)}: ${paymentLook(p.status).label}',
-        body: '$amt ${d.method.label} · ${paymentWhere(d)}',
-        at: p.events.last.at,
+        reason: _paymentNotificationReason(p),
+        summary: '$amt via ${d.method.label} for ${paymentWhere(d)}.',
+        at: p.events.lastOrNull?.at ?? p.createdAt,
         route: '/payments/${p.id}',
       ));
     }
@@ -505,7 +571,8 @@ List<AppNotification> buildNotifications(Snapshot s, {required AppUser user, req
         icon: Icons.task_alt_rounded,
         tone: Tone.ac,
         title: 'Completion claimed: ${t.task.subject}',
-        body: '${t.where} · ${t.assignee}',
+        reason: 'DoorLoop shows the task as complete. The completion still needs verification.',
+        summary: '${t.where} · ${t.assignee}',
         at: t.task.updatedAt ?? tasksAt,
         route: '/tasks/${t.task.id}',
       ));
@@ -516,7 +583,8 @@ List<AppNotification> buildNotifications(Snapshot s, {required AppUser user, req
         icon: Icons.schedule_rounded,
         tone: Tone.er,
         title: '${t.task.subject} is overdue',
-        body: '${t.where} · ${t.overdueDays} days past due',
+        reason: t.task.dueDate == null ? 'DoorLoop marked this open task as overdue.' : 'The task is still open after its ${fullDate(t.task.dueDate!)} due date.',
+        summary: '${t.where} · ${t.assignee}',
         at: tasksAt,
         route: '/tasks/${t.task.id}',
       ));

@@ -1,3 +1,5 @@
+import { reportPushCopy } from "./report_copy.ts";
+
 const scope = "https://www.googleapis.com/auth/firebase.messaging";
 const tokenEndpoint = "https://oauth2.googleapis.com/token";
 const firebaseProject = "rotolo-operations";
@@ -35,6 +37,22 @@ async function accessToken(serviceAccount: string): Promise<string> {
   return (await response.json()).access_token;
 }
 
+async function reportMetadata(url: string, serviceRole: string, reportId: string) {
+  try {
+    const params = new URLSearchParams({ select: "business_date,status", id: "eq." + reportId, data_mode: "eq.live", limit: "1" });
+    const response = await fetch(url + "/rest/v1/reports?" + params, {
+      headers: { apikey: serviceRole, authorization: "Bearer " + serviceRole },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!response.ok) return;
+    const rows = await response.json();
+    return Array.isArray(rows) ? rows[0] : undefined;
+  } catch {
+    // An unavailable date or status must not prevent delivery of a claimed alert.
+    return undefined;
+  }
+}
+
 Deno.serve(async (request) => {
   if (request.method !== "POST") return new Response(null, {status: 405});
   const secret = request.headers.get("x-ingest-secret");
@@ -51,7 +69,7 @@ Deno.serve(async (request) => {
     if (!account || !url || !serviceRole) return new Response(null, {status: 503});
 
     // The database checks the shared worker secret and claims only eligible
-    // live reports. Generic notification text contains no report contents.
+    // live reports. Push copy uses only report metadata suitable for the lock screen.
     const response = await fetch(url + "/rest/v1/rpc/n8n_claim_report_push", {
       method: "POST",
       headers: {"content-type": "application/json", apikey: serviceRole, authorization: "Bearer " + serviceRole, "x-ingest-secret": secret},
@@ -62,7 +80,9 @@ Deno.serve(async (request) => {
     const recipients: {token: string}[] = await response.json();
     if (!recipients.length) return Response.json({accepted: 0, rejected: 0});
 
-    const authorization = "Bearer " + await accessToken(account);
+    const [firebaseToken, metadata] = await Promise.all([accessToken(account), reportMetadata(url, serviceRole, report_id)]);
+    const authorization = "Bearer " + firebaseToken;
+    const notification = reportPushCopy(metadata);
     let accepted = 0;
     let rejected = 0;
     const failureCodes: Record<string, number> = {};
@@ -73,7 +93,7 @@ Deno.serve(async (request) => {
           headers: {authorization, "content-type": "application/json"},
           body: JSON.stringify({message: {
             token,
-            notification: {title: "Daily operations report ready", body: "Tap to open Rotolo."},
+            notification,
             data: {type: "report_ready", report_id},
           }}),
           signal: AbortSignal.timeout(10_000),

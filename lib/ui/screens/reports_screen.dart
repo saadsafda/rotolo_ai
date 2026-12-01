@@ -136,27 +136,6 @@ class _ReportRow extends StatelessWidget {
   }
 }
 
-/// One-line digest built only from returned figures.
-String reportLine(Report r) {
-  final parts = <String>[];
-  final deals = r[SectionSource.fubDeals];
-  if (deals != null && deals.isAvailable) parts.add('${DealsPayload(deals.payload).count('open') ?? '?'} open deals');
-  final rent = r[SectionSource.doorloopRent];
-  if (rent != null && rent.isAvailable) {
-    final review = RentPayload(rent.payload).leases.map(LeaseView.new).where((l) => l.needsReview).length;
-    parts.add('$review leases to review');
-  }
-  final tasks = r[SectionSource.doorloopTasks];
-  if (tasks != null && tasks.isAvailable) {
-    parts.add('${TasksPayload(tasks.payload).tasks.where((t) => t.isOverdue && !t.completionClaimed).length} tasks overdue');
-  }
-  final gaps = [for (final s in r.sections.values) if (s.status != 'complete') _gapName(s)];
-  final head = parts.isEmpty ? '' : '${parts.join(' · ')}. ';
-  return gaps.isEmpty ? '${head}All sources complete.' : '$head${gaps.join(', ')}.';
-}
-
-String _gapName(ReportSection s) => '${SourceHealth(s, false).name} ${s.status == 'unavailable' ? 'unavailable' : 'partial'}';
-
 String sourceLine(Report r, SectionSource s) {
   final sec = r[s];
   if (sec == null) return 'Not in this report';

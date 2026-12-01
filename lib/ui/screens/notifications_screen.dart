@@ -75,11 +75,6 @@ class _NotificationsScreenState extends ConsumerState<NotificationsScreen> {
                       ),
                     ]),
                   ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
-                child: Text('In-app alerts are based on recent reports and requests.',
-                    style: TextStyle(fontSize: 12, height: 1.4, color: t.mu)),
-              ),
             ]);
           },
         ),
@@ -115,9 +110,13 @@ class _Row extends ConsumerWidget {
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(n.title, style: TextStyle(fontSize: 14, height: 1.35, fontWeight: unread ? FontWeight.w600 : FontWeight.w500)),
-                const SizedBox(height: 2),
-                Text(n.body, style: TextStyle(fontSize: 13, height: 1.35, color: t.mu)),
-                const SizedBox(height: 2),
+                const SizedBox(height: 4),
+                Text(n.reason, maxLines: 3, overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13, height: 1.35, color: t.tx)),
+                const SizedBox(height: 4),
+                Text(n.summary, maxLines: 3, overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13, height: 1.35, color: t.mu)),
+                const SizedBox(height: 6),
                 Text('${n.category} · $at', style: TextStyle(fontSize: 12, color: t.mu)),
               ]),
             ),

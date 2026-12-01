@@ -257,7 +257,11 @@ void main() {
     await tester.tap(bell);
     await tester.pumpAndSettle();
     expect(find.text('Notifications'), findsOneWidget);
-    expect(find.textContaining('Daily report for Nov 18 is ready'), findsOneWidget);
+    final title = find.text('Daily report for Nov 18 is ready with gaps');
+    expect(title, findsOneWidget);
+    final row = find.ancestor(of: title, matching: find.byType(InkWell)).first;
+    expect(find.descendant(of: row, matching: find.text('Some sources returned incomplete data or were unavailable.')), findsOneWidget);
+    expect(find.descendant(of: row, matching: find.textContaining('Attorney email evidence covers only the first batch')), findsOneWidget);
     await tester.tap(find.text('Mark all read'));
     await tester.pumpAndSettle();
     await go(tester, c, '/home');
