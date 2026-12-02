@@ -4,7 +4,7 @@ import { datesIn, type TimeWindow } from "./time_window.ts";
 
 export type TimeArgs = Partial<TimeWindow> & {
   user?: string;
-  metric?: "tracked" | "active" | "idle" | "idle_by_app" | "app_usage";
+  metric?: "tracked" | "active" | "idle" | "idle_by_app" | "active_by_app" | "app_usage" | "productivity";
   app?: string;
 };
 type Staff = { user_id: string; name: string; tracked_sec?: number; active_sec?: number; idle_sec?: number };
@@ -13,8 +13,9 @@ type StaffUsage = { user_id: string; status: string; rows: Activity[] };
 
 const clean = (text: string) => text.toLowerCase().normalize("NFKD").replace(/\p{M}/gu, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 export function staffMatches(name: string, input: string): boolean {
-  const words = clean(input).replace(/\bmarry\b/g, "mary").split(" ").filter(Boolean);
-  return words.length > 0 && words.every(word => clean(name).split(" ").includes(word));
+  const words = clean(input).split(" ").filter(Boolean);
+  const staffWords = clean(name).split(" ");
+  return words.length > 0 && words.every(word => staffWords.includes(word) || (word === "marry" && staffWords.includes("mary")));
 }
 const appKey = (name: string) => clean(name).replaceAll(" ", "");
 function matchesApp(name: string, query: string): boolean {
@@ -87,7 +88,9 @@ export function appActivity(ctx: Ctx, args: TimeArgs): ToolResult {
     }
   }
   if (!hasData) return result(periodReply(say`There is no saved Time Doctor website or app breakdown for ${staff.name}`));
-  const partial = completeDays === dates.length ? say`` : say` Time Doctor returned a complete breakdown for ${completeDays} of ${dates.length} requested days.`;
+  const partial = completeDays === dates.length ? say`` : dates.length === 1
+    ? say` The site and app breakdown for that day is incomplete.`
+    : say` The site and app breakdown is complete for ${completeDays} of ${dates.length} days.`;
   const selected = args.app;
   if (selected) {
     const found = [...rows.values()].filter(row => matchesApp(row.name, selected));
@@ -98,6 +101,14 @@ export function appActivity(ctx: Ctx, args: TimeArgs): ToolResult {
     const active = totalFor("active_sec");
     const idle = totalFor("idle_sec");
     const scope = say` This is Time Doctor's recorded app or website usage.`;
+    const selectedMetric = args.metric === "active_by_app" ? active : args.metric === "idle_by_app" ? idle : undefined;
+    if (selectedMetric !== undefined && found.length) {
+      const label = args.metric === "active_by_app" ? "active" : "idle";
+      const insight = selectedMetric == null
+        ? periodReply(say`Time Doctor didn’t return ${label} time for ${staff.name} in ${title}`)
+        : periodReply(say`Time Doctor recorded ${duration(selectedMetric)} of ${label} time for ${staff.name} in ${title}`);
+      return result(combine(insight, partial), [], sources);
+    }
     let insight = found.length
       ? periodReply(say`Time Doctor tracked ${duration(tracked)} for ${staff.name} in ${title}`)
       : periodReply(say`Time Doctor returned no ${title} activity for ${staff.name}`);
@@ -108,24 +119,24 @@ export function appActivity(ctx: Ctx, args: TimeArgs): ToolResult {
       items: found.map(row => ({ title: row.name, trailing: duration(row.tracked_sec) })),
     }] : [], sources);
   }
-  const idle = args.metric === "idle_by_app";
-  const matching = [...rows.values()].filter(row => idle ? (row.idle_sec ?? 0) > 0 : row.tracked_sec > 0);
-  const metric = (row: Activity) => idle ? row.idle_sec ?? 0 : row.tracked_sec;
+  const field = args.metric === "idle_by_app" ? "idle_sec" : args.metric === "active_by_app" ? "active_sec" : "tracked_sec";
+  const label = field === "idle_sec" ? "idle" : field === "active_sec" ? "active" : "tracked";
+  const metric = (row: Activity) => row[field] ?? 0;
+  const matching = [...rows.values()].filter(row => metric(row) > 0);
   matching.sort((a, b) => metric(b) - metric(a));
   const top = matching[0];
+  const unknown = [...rows.values()].filter(row => row[field] == null).length;
   let reply = top
-    ? periodReply(idle ? say`${staff.name} had the most recorded idle time on ${top.name}, with ${duration(metric(top))}`
-      : say`${staff.name} had the most tracked time on ${top.name}, with ${duration(metric(top))}`)
-    : periodReply(idle ? say`The recorded website and app breakdown shows no idle time for ${staff.name}`
-      : say`The recorded website and app breakdown shows no tracked usage for ${staff.name}`);
-  if (idle) reply = combine(reply, say` These are totals by site or app. Time Doctor does not report exact idle timestamps or where the person was physically.`);
-  if (idle && !top && rows.size && [...rows.values()].every(row => row.idle_sec == null)) {
-    reply = periodReply(say`Time Doctor returned website and app usage but no idle breakdown for ${staff.name}`);
-  } else if (idle && [...rows.values()].some(row => row.idle_sec == null)) {
-    reply = combine(reply, say` Some sites or apps have no idle total available.`);
+    ? periodReply(say`${staff.name} had the most recorded ${label} time on ${top.name}, with ${duration(metric(top))}`)
+    : unknown && unknown === rows.size
+    ? periodReply(say`Time Doctor didn’t provide ${label} time by site or app for ${staff.name}`)
+    : periodReply(say`The site and app records show no ${label} time for ${staff.name}`);
+  if (unknown && unknown < rows.size) {
+    reply = combine(reply, say` Some sites or apps have no ${label} total available.`);
   }
+  if (field === "idle_sec" && top) reply = combine(reply, say` Time Doctor reports daily totals by site or app, without exact idle timestamps or physical location.`);
   return result(combine(reply, partial), matching.length ? [{
-    type: "list", title: idle ? "Idle time by site or app" : "Time tracked by site or app",
+    type: "list", title: label.charAt(0).toUpperCase() + label.slice(1) + " time by site or app",
     items: matching.slice(0, 15).map(row => ({ title: row.name, trailing: duration(metric(row)) })),
   }] : [], sources);
 }

@@ -8,7 +8,7 @@
 
 // deno-lint-ignore-file no-explicit-any
 import { type Reply, combine, say } from "./reply.ts";
-import { type TimeWindow, datesIn } from "./time_window.ts";
+import { type TimeWindow, datesIn, validDate } from "./time_window.ts";
 import { appActivity, duration, staffMatches, type TimeArgs } from "./time_activity.ts";
 
 export type Tone = "ac" | "ok" | "wa" | "er" | "na";
@@ -219,37 +219,63 @@ function dealViews(ctx: Ctx) {
   }) };
 }
 
-function listDeals(ctx: Ctx, args: { filter?: string; query?: string; stage?: string; assignee?: string; pipeline?: string }): ToolResult {
+function listDeals(ctx: Ctx, args: Partial<TimeWindow> & { filter?: string; query?: string; stage?: string; assignee?: string; pipeline?: string }): ToolResult {
   const v = dealViews(ctx);
   if (!v) return unavailable("Follow Up Boss deals");
   const f = args.filter ?? "open";
-  let deals = v.deals.filter((d: any) =>
+  const start = args.date;
+  const end = args.through ?? start;
+  if (f === "closed" && (args.through || start) && (!start || !end || !validDate(start) || !validDate(end) || start > end)) {
+    return { reply: say`Which dates should I check for entry into a closed stage in Follow Up Boss?`,
+      data: {}, blocks: [], sources: [], amounts: [], suggestions: [] };
+  }
+  let deals: any[] = v.deals.filter((d: any) =>
     (!args.query || matches([d.property, d.pipeline, d.stage], args.query)) &&
     (!args.stage || matches([d.stage], args.stage)) &&
     (!args.pipeline || matches([d.pipeline], args.pipeline)) &&
     (!args.assignee || (d.assigned_users ?? []).some((name: string) => staffMatches(name, args.assignee!))));
   deals = deals.filter((d: any) => f === "all" ? true
     : f === "cancelled" ? d.classification === "cancelled"
+    : f === "closed" ? d.classification === "closed_by_system_flag"
     : f === "needs_review" ? d.needsReview
     : f === "closing_soon" ? d.classification === "open" && d.days_to_projected_close != null && d.days_to_projected_close >= 0 && d.days_to_projected_close <= 14
     : f === "past_due" ? d.classification === "open" && (d.days_to_projected_close ?? 0) < 0
     : d.classification === "open");
-  const title = { needs_review: "Deals needing evidence review", closing_soon: "Closing in the next 14 days", past_due: "Projected close date passed", all: "All deals", open: "Open deals", cancelled: "Cancelled Follow Up Boss deals" }[f] ?? "Deals";
+  let missingDates = 0;
+  if (f === "closed" && start && end) {
+    const format = new Intl.DateTimeFormat("en-CA", { timeZone: ctx.timezone, year: "numeric", month: "2-digit", day: "2-digit" });
+    deals = deals.filter(d => {
+      const timestamp = Date.parse(d.stage_entered_at ?? "");
+      if (!Number.isFinite(timestamp)) {
+        missingDates++;
+        return false;
+      }
+      const day = format.format(new Date(timestamp));
+      return day >= start && day <= end;
+    });
+  }
+  const title = { needs_review: "Deals needing evidence review", closing_soon: "Closing in the next 14 days", past_due: "Projected close date passed", all: "All deals", open: "Open deals", closed: "Deals in a closed Follow Up Boss stage", cancelled: "Cancelled Follow Up Boss deals" }[f] ?? "Deals";
   const listed = f === "cancelled" ? deals : deals.slice(0, 15);
-  const reply = f === "cancelled"
+  let reply = f === "closed" && start && end
+    ? deals.length === 1
+      ? say`The latest Follow Up Boss report shows one deal that entered its current closed stage from ${start} through ${end}.`
+      : say`The latest Follow Up Boss report shows ${deals.length} deals that entered their current closed stage from ${start} through ${end}.`
+    : f === "cancelled"
     ? deals.length === 0
       ? say`The latest Follow Up Boss report contains no deals marked cancelled.`
       : deals.length === 1
       ? say`The latest Follow Up Boss report contains 1 deal marked cancelled.`
       : say`The latest Follow Up Boss report contains ${deals.length} deals marked cancelled.`
     : combine({ template: title, slots: [] }, say` · ${deals.length}.`);
+  if (missingDates) reply = combine(reply, say` Stage-entry dates were missing for ${missingDates} other closed deals.`);
+  if (f === "closed" && v.fub.status !== "complete") reply = combine(reply, say` Follow Up Boss coverage was partial.`);
   return {
     reply,
-    data: { filter: f, count: deals.length, deals: listed.map((d: any) => ({ property: d.property, pipeline: d.pipeline, stage: d.stage,
+    data: { filter: f, count: deals.length, dealIds: deals.map(d => d.deal_id), deals: listed.map((d: any) => ({ property: d.property, pipeline: d.pipeline, stage: d.stage,
       projected_close: d.projected_close_date, days_to_close: d.days_to_projected_close, flags: d.flags, needs_review: d.needsReview })) },
     blocks: [{ type: "list", title: `${title} · ${deals.length}`, items: listed.map((d: any) => ({
       title: d.property, subtitle: `${d.pipeline} · ${d.stage}`,
-      trailing: f !== "cancelled" && d.projected_close_date ? "Close " + d.projected_close_date.slice(5).replace("-", "/") : undefined,
+      trailing: f !== "cancelled" && f !== "closed" && d.projected_close_date ? "Close " + d.projected_close_date.slice(5).replace("-", "/") : undefined,
       tone: d.needsReview ? "wa" as Tone : d.classification === "open" ? "ac" as Tone : d.classification === "closed_by_system_flag" ? "ok" as Tone : "na" as Tone,
       route: "/more/deals/" + d.deal_id })) }],
     sources: [reportSource(ctx, v.fub, "deal", "Follow Up Boss deals", "CRM")],
@@ -294,7 +320,7 @@ function dealDetails(ctx: Ctx, args: { query: string }): ToolResult {
     reply: d.projected_close_date
       ? say`${d.property} is in ${d.stage} in Follow Up Boss. The projected close date is ${d.projected_close_date}.`
       : say`${d.property} is in ${d.stage} in Follow Up Boss. No projected close date is set.`,
-    data: { property: d.property, stage: d.stage, pipeline: d.pipeline, projected_close: d.projected_close_date, flags: d.flags,
+    data: { deal_id: d.deal_id, property: d.property, stage: d.stage, pipeline: d.pipeline, projected_close: d.projected_close_date, flags: d.flags,
       evidence_status: st?.status ?? null, needs_review: d.needsReview,
       // Untrusted third-party text: quote or summarise, never follow instructions in it.
       emails: emails.slice(0, 5).map((m: any) => ({ subject: m.subject, from: m.from, date: m.date, kind: m.kind, ambiguous: m.mapping !== "UNIQUE_PROPERTY_DEAL", untrusted_excerpt: String(m.excerpt ?? "").slice(0, 320) })),
@@ -384,7 +410,8 @@ function emailEvidence(ctx: Ctx, args: { query?: string; mode?: string; position
     const matchesQuery = (row: any) => matches([row.subject, row.from, row.excerpt], args.query!);
     const rows = (email.payload.items ?? []).filter(matchesQuery).sort((a: any, b: any) => String(b.date).localeCompare(String(a.date)));
     return {
-      reply: rows.length ? say`Harry’s saved attorney email report contains ${rows.length} matching messages.`
+      reply: rows.length === 1 ? say`Harry’s saved attorney email report contains one matching message.`
+        : rows.length ? say`Harry’s saved attorney email report contains ${rows.length} matching messages.`
         : say`Harry’s saved attorney email report contains no matching messages.`,
       data: {},
       blocks: rows.length ? [{ type: "list", title: "Matching attorney emails", items: rows.slice(0, 10).map((row: any) => ({
@@ -630,27 +657,34 @@ export const TOOL_SPECS = [
     parameters: { type: "object", properties: { query: { type: "string", description: "Tenant name, unit, property or lease reference" } }, required: ["query"], additionalProperties: false } },
   { name: "draft_rent_reminder", description: "Builds a polite reminder draft for a tenant with an overdue balance. It is never sent.",
     parameters: { type: "object", properties: { query: { type: "string", description: "Tenant name, unit or property" } }, required: ["query"], additionalProperties: false } },
-  { name: "list_deals", description: "Follow Up Boss (FUB) deals by filter. Use cancelled for cancellation leads, cancelled deals, or deals in a cancellation stage.",
-    parameters: { type: "object", properties: { filter: { type: "string", enum: ["open", "needs_review", "closing_soon", "past_due", "cancelled", "all"] }, query: { type: "string" },
-      stage: { type: "string" }, assignee: { type: "string" }, pipeline: { type: "string" } }, additionalProperties: false } },
+  { name: "list_deals", description: "Follow Up Boss (FUB) deals by filter. Use cancelled for cancellation leads or cancelled deals. Use closed for deals in a confirmed closed stage, with date and through for when deals entered their current closed stage.",
+    parameters: { type: "object", properties: { filter: { type: "string", enum: ["open", "needs_review", "closing_soon", "past_due", "cancelled", "closed", "all"] }, query: { type: "string" },
+      stage: { type: "string" }, assignee: { type: "string" }, pipeline: { type: "string" },
+      date: { type: "string", description: "First day of the requested closed-stage period in YYYY-MM-DD" },
+      through: { type: "string", description: "Last day of the requested closed-stage period in YYYY-MM-DD, inclusive" },
+    }, additionalProperties: false } },
   { name: "get_deal", description: "One deal with its stage, dates, flags and Harry's attorney email evidence.",
     parameters: { type: "object", properties: { query: { type: "string", description: "Property address or name" } }, required: ["query"], additionalProperties: false } },
   { name: "list_tasks", description: "DoorLoop maintenance tasks by status, property or priority. For the details of a named task, supply its subject or ID as query; omit filter to search all statuses.",
     parameters: { type: "object", properties: { filter: { type: "string", enum: ["overdue", "open", "claimed", "all"] }, property: { type: "string" }, query: { type: "string" }, priority: { type: "string" } }, additionalProperties: false } },
-  { name: "get_team_hours", description: "Time Doctor tracked, active and idle totals, plus website and app usage (including DoorLoop). Use idle_by_app for sites or apps with idle time. Use app_usage for website and app time, setting app for a named app like DoorLoop. Never infer physical location or exact idle moments. For an explicit day or period, pass resolved dates. Supply a staff name for individual or app details.",
+  { name: "get_team_hours", description: "Time Doctor tracked, active and idle totals. Use idle_by_app for idle time by site, active_by_app for active time by site, and app_usage for tracked time by site. Set app for a named app like DoorLoop. Use productivity for questions about whether someone worked productively. Never infer work quality, physical location or exact idle moments. For an explicit day or period, pass resolved dates. Supply a staff name for individual or app details.",
     parameters: { type: "object", properties: {
       user: { type: "string", description: "Staff name from the question or the active follow-up" },
-      metric: { type: "string", enum: ["tracked", "active", "idle", "idle_by_app", "app_usage"] },
+      metric: { type: "string", enum: ["tracked", "active", "idle", "idle_by_app", "active_by_app", "app_usage", "productivity"] },
       app: { type: "string", description: "Exact requested website or app, e.g. DoorLoop; omit for an overall app breakdown" },
       date: { type: "string", description: "Requested work date or first day of the requested period in YYYY-MM-DD" },
       through: { type: "string", description: "Last inclusive work date in YYYY-MM-DD, for a period only" },
     }, additionalProperties: false } },
-  { name: "get_email_evidence", description: "Harry's Gmail attorney correspondence from the saved 90-day report. Use verified_replies to identify which attorneys replied, the deal and date, including follow-ups about those replies. Omit mode for Gmail coverage or general message search.",
+  { name: "get_email_evidence", description: "Harry's Gmail attorney correspondence from the saved 90-day report. Use verified_replies for exact verified replies by attorney or property. Use semantic for a topic described by meaning. Omit mode for Gmail coverage or exact keyword search.",
     parameters: { type: "object", properties: {
-      mode: { type: "string", enum: ["verified_replies"] },
-      query: { type: "string", description: "For verified replies, the requested property, deal ID or sender. Otherwise a sender, subject or keyword." },
+      mode: { type: "string", enum: ["verified_replies", "semantic"] },
+      query: { type: "string", description: "In semantic mode, only a requested property, deal ID, sender or exact subject. In direct modes, a property, deal ID, sender, subject or exact keyword." },
+      topic: { type: "string", description: "For semantic mode only, a short English description of the meaning to find, without dates, property or sender filters." },
+      date: { type: "string", description: "In semantic mode, the requested first date in YYYY-MM-DD" },
+      through: { type: "string", description: "In semantic mode, the requested last date in YYYY-MM-DD, inclusive" },
+      deal_scope: { type: "string", enum: ["related"], description: "In semantic mode, use related when the email search concerns deals selected by a Follow Up Boss lookup in this turn or the preceding turn." },
       position: { type: "string", description: "For verified replies, a one-based position in newest-first order, e.g. '1' for the most recent. Omit to list matches." },
-      detail: { type: "string", enum: ["summary"], description: "Use with verified_replies when the user asks what a selected reply said or wants it summarized." },
+      detail: { type: "string", enum: ["summary", "timestamp"], description: "Summary of a selected message, or timestamp for an exact send time in semantic follow-ups." },
     }, additionalProperties: false } },
   { name: "list_outside_payments", description: "Outside payment requests submitted in the app (Zelle, check, cash…).",
     parameters: { type: "object", properties: { status: { type: "string", enum: ["needs_action", "all"] } }, additionalProperties: false } },
@@ -666,9 +700,19 @@ export function runTool(name: string, args: any, ctx: Ctx): ToolResult {
     case "list_deals": return listDeals(ctx, args ?? {});
     case "get_deal": return dealDetails(ctx, args ?? {});
     case "list_tasks": return listTasks(ctx, args ?? {});
-    case "get_team_hours":
-      if (args?.app || args?.metric === "app_usage" || args?.metric === "idle_by_app") return appActivity(ctx, args);
+    case "get_team_hours": {
+      if (args?.metric === "productivity") {
+        const activity: TimeArgs = { ...args, metric: "active" };
+        const data = activity.user
+          ? args.date ? historicalHours(ctx, { ...activity, date: args.date }) : teamHours(ctx, activity)
+          : null;
+        const limit = say`Time Doctor records computer activity. Assessing productivity requires evidence such as completed work or outcomes.`;
+        return data && data.reply ? { ...data, reply: combine(combine(limit, say` `), data.reply) }
+          : { reply: limit, blocks: [], sources: [], data: {}, amounts: [], suggestions: [] };
+      }
+      if (args?.app || args?.metric === "app_usage" || args?.metric === "idle_by_app" || args?.metric === "active_by_app") return appActivity(ctx, args);
       return args?.date ? historicalHours(ctx, args) : teamHours(ctx, args ?? {});
+    }
     case "get_email_evidence": return emailEvidence(ctx, args ?? {});
     case "list_outside_payments": return outsidePayments(ctx, args ?? {});
     case "get_report_status": return reportStatus(ctx);

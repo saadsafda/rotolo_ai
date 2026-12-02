@@ -23,6 +23,40 @@ export function datesIn(window: TimeWindow): string[] {
 const monthNames = "january february march april may june july august september october november december".split(" ");
 const monthPattern = monthNames.map(name => `${name.slice(0, 3)}(?:${name.slice(3)})?`).join("|");
 const englishDate = new RegExp(`\\b(?:(${monthPattern})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?[,]?\\s+(\\d{4})|(\\d{1,2})(?:st|nd|rd|th)?\\s+(${monthPattern})\\.?[,]?\\s+(\\d{4}))\\b`, "gi");
+const namedMonth = new RegExp(`\\b(?:in|during|for) (${monthNames.join("|")})(?: (\\d{4}))?\\b(?!\\.? +\\d{1,2}\\b)`, "i");
+
+export function namedMonthWindow(text: string, today: string): TimeWindow | undefined {
+  const match = text.match(namedMonth);
+  if (!match) return;
+  const month = monthNames.indexOf(match[1].toLowerCase()) + 1;
+  let year = Number(match[2] ?? today.slice(0, 4));
+  if (!match[2] && month > Number(today.slice(5, 7))) year--;
+  const date = String(year).padStart(4, "0") + "-" + String(month).padStart(2, "0") + "-01";
+  if (!validDate(date)) return;
+  const next = new Date(date + "T00:00:00Z");
+  next.setUTCMonth(next.getUTCMonth() + 1, 0);
+  return { date, through: next.toISOString().slice(0, 10) };
+}
+
+// Both endpoints must use a consistent ordering. A day above 12 can disambiguate
+// the whole span, as in "1-11 2026 to 30 11 2026".
+export function numericDateRange(text: string): TimeWindow | null | undefined {
+  const iso = text.match(/\b(\d{4}-\d{2}-\d{2})\s*(?:to|through|until|[–—])\s*(\d{4}-\d{2}-\d{2})\b/i);
+  if (iso) {
+    const [, date, through] = iso;
+    return validDate(date) && validDate(through) && date <= through ? { date, through } : null;
+  }
+  const local = text.match(/\b(\d{1,2})[-/.\s]+(\d{1,2})[-/.\s]+(\d{4})\s*(?:to|through|until|[–—])\s*(\d{1,2})[-/.\s]+(\d{1,2})[-/.\s]+(\d{4})\b/i);
+  if (!local) return;
+  const [, a, b, year, c, d, endYear] = local;
+  const isoDate = (y: string, month: string, day: string) => y + "-" + month.padStart(2, "0") + "-" + day.padStart(2, "0");
+  const dayFirst = { date: isoDate(year, b, a), through: isoDate(endYear, d, c) };
+  const monthFirst = { date: isoDate(year, a, b), through: isoDate(endYear, c, d) };
+  const isValid = (window: typeof dayFirst) => validDate(window.date) && validDate(window.through);
+  const valid = isValid(dayFirst) && isValid(monthFirst) && (dayFirst.date !== monthFirst.date || dayFirst.through !== monthFirst.through)
+    ? null : isValid(dayFirst) ? dayFirst : isValid(monthFirst) ? monthFirst : null;
+  return valid && valid.date <= valid.through ? valid : null;
+}
 
 export function requestedWindow(text: string, today: string, exact = false): TimeWindow | undefined {
   const offsets: Record<string, number> = { today: 0, yesterday: -1, tomorrow: 1, "day before yesterday": -2 };
@@ -49,7 +83,8 @@ export function requestedWindow(text: string, today: string, exact = false): Tim
 }
 
 export function ambiguousDate(text: string): boolean {
-  for (const [, first, second] of text.matchAll(/\b(\d{1,2})[/.](\d{1,2})(?:[/.]\d{2,4})?\b/g)) {
+  const withoutIsoDates = text.replace(/\b\d{4}-\d{2}-\d{2}\b/g, "");
+  for (const [, first, second] of withoutIsoDates.matchAll(/\b(\d{1,2})[/.-](\d{1,2})(?:[/.-]\d{2,4})?\b/g)) {
     if (+first >= 1 && +first <= 12 && +second >= 1 && +second <= 12 && first !== second) return true;
   }
   return false;

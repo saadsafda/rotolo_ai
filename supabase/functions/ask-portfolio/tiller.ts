@@ -4,9 +4,9 @@ import { money, type ToolResult } from "./tools.ts";
 
 export const tillerTool = {
   name: "get_tiller",
-  description: "Read Harry's private Tiller balances and transactions. Use mode spending for how much was spent, largest_expense for the biggest purchase or expense, transactions to list records, or balances for account balances. Supply a named account even if Tiller is not mentioned. For a related follow-up reuse the prior account and dates unless the user changes them.",
+  description: "Read Harry's private Tiller feed. Use accounts for an overview, count or names of the financial accounts, spending for total expenses, largest_expense for the biggest expense, transactions to list records, or balances for balances. Supply a named account when requested and leave it out to check all connected accounts. Reuse account and dates for related follow-ups unless changed.",
   parameters: { type: "object", properties: {
-    mode: { type: "string", enum: ["balances", "transactions", "spending", "largest_expense"] },
+    mode: { type: "string", enum: ["accounts", "balances", "transactions", "spending", "largest_expense"] },
     date: { type: "string", description: "Requested date or start date in YYYY-MM-DD" },
     through: { type: "string", description: "Last date of a transaction range in YYYY-MM-DD, inclusive" },
     account: { type: "string", description: "Account name from the question" },
@@ -168,6 +168,13 @@ export function tillerMonthWindow(text: string, today: string) {
   return { date: last.slice(0, 7) + "-01", through: last };
 }
 
+export function tillerTrailingWindow(today: string, days = 30) {
+  return {
+    date: new Date(Date.parse(today + "T00:00:00Z") - (days - 1) * 86_400_000).toISOString().slice(0, 10),
+    through: today,
+  };
+}
+
 function isExpense(row: Entry): boolean {
   if (row.amount >= 0 || row.categoryType === "transfer" || row.categoryType === "income") return false;
   if (row.categoryType === "expense") return true;
@@ -198,12 +205,12 @@ function expenseResult(rows: Entry[], args: Args, start: string, end: string): T
 }
 
 export async function readTiller(http: typeof fetch, cfg: Config, args: Args, today: string): Promise<ToolResult> {
-  const balances = args.mode === "balances";
+  const accounts = args.mode === "accounts";
+  const balances = args.mode === "balances" || accounts;
   const expenses = args.mode === "spending" || args.mode === "largest_expense";
   if (!balances && !expenses && args.mode !== "transactions") return message(say`Would you like Tiller account balances or transactions for a particular date?`);
   const end = args.through ?? args.date ?? today;
-  const defaultStart = new Date(Date.parse(today + "T00:00:00Z") - 29 * 86_400_000).toISOString().slice(0, 10);
-  const start = args.date ?? defaultStart;
+  const start = args.date ?? tillerTrailingWindow(today).date;
   if (!validDate(start) || !validDate(end) || start > end || balances && args.through) {
     return message(say`Which date or date range should I check in Tiller?`);
   }
@@ -214,6 +221,16 @@ export async function readTiller(http: typeof fetch, cfg: Config, args: Args, to
     if (expenses) return expenseResult(matches, args, start, end);
     const accountIds = new Set<string>();
     const rows = balances ? matches.filter(entry => !accountIds.has(entry.id) && accountIds.add(entry.id)) : matches;
+    if (accounts) {
+      const names = rows.map(row => row.account).join(", ");
+      return {
+        ...message(!rows.length ? say`The connected Tiller sheet has no saved account balances.`
+          : rows.length === 1 ? say`The connected Tiller sheet lists one financial account, ${names}. Its latest balance is dated ${rows[0].date}.`
+          : say`The connected Tiller sheet lists ${rows.length} financial accounts. They are ${names}. The newest balance is dated ${rows[0].date}.`),
+        sources: [{ kind: "ledger", title: "Tiller", subtitle: "Connected sheet · Balance History" }],
+        suggestions: ["Show expenses for the last 30 days", "Show Tiller balances"],
+      };
+    }
     const reply = !rows.length ? say`Tiller has no matching entries in the connected sheet for that request.`
       : balances ? say`Tiller recorded balances for ${rows.length} accounts as of ${end}. Each account shows its latest available balance date.`
       : say`The connected Tiller sheet contains ${rows.length} matching transactions from ${start} through ${end}.`;

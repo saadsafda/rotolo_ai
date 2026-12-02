@@ -325,12 +325,13 @@ Deno.test("a clarification can be answered with just the missing detail", async 
   const first = await (await handle(ask(question), env(), http)).json();
   const next = await (await handle(historyRequest([
     { role: "user", text: question },
-    { role: "assistant", text: first.answer },
+    { role: "assistant", text: first.answer, context_tools: first.context_tools },
     { role: "user", text: "Alpha" },
   ]), env(), http)).json();
   assert(first.answer.startsWith("Which staff member"), "specific clarification");
   assert(next.answer.includes("Alpha") && next.sources[0].kind === "time", "short answer continues the topic");
   assert(JSON.stringify(seen.openai[1]).includes(question), "original question is available to resolve the short answer");
+  assert(JSON.stringify(seen.openai[1]).includes(first.answer), "the router sees the pending question the user answered");
 });
 
 Deno.test("an explicit reply language protects computed numbers and does not expose record data", async () => {
@@ -443,6 +444,48 @@ Deno.test("Time Doctor details distinguish idle sites from tracked hours in Door
   assert(second.answer.includes("exact idle timestamps"), "does not infer an idle timestamp or physical location");
 });
 
+Deno.test("Mary's idle, active and productivity follow-ups use the same work date and the requested measurement", async () => {
+  const workDate = "2026-11-30";
+  const snapshot = timeSnapshot(workDate, 7);
+  const time = snapshot.report_sections[0];
+  time.payload.users = [{ user_id: "mary", name: "Mary Dalipe", tracked_sec: 25_560, active_sec: 9846, idle_sec: 15_714 }];
+  time.payload.web_app_usage = [{ user_id: "mary", status: "partial", rows: [
+    { name: "most-tracked.test", tracked_sec: 6000, active_sec: 300, idle_sec: 5700 },
+    { name: "most-active.test", tracked_sec: 3000, active_sec: 2850, idle_sec: 150 },
+    { name: "active-not-returned.test", tracked_sec: 8000, active_sec: null, idle_sec: null },
+  ] }];
+  const seen = { openai: [] as any[], restAuth: [] as string[] };
+  const http = fakeHttp([], seen, { sections: [time], history: [snapshot] });
+  const messages: unknown[] = [];
+  async function turn(text: string) {
+    messages.push({ role: "user", text });
+    const result = await (await handle(historyRequest(messages), env(), http)).json();
+    messages.push({ role: "assistant", text: result.answer, context_tools: result.context_tools });
+    assert(result.context_tools[0]?.args.date === workDate, "retains the selected work date");
+    return result;
+  }
+  const hours = await turn("how many hours marry spend on 2026-11-30");
+  assert(hours.answer.includes("Mary Dalipe tracked 7.1 h"), "the directory resolves the spelling without a question");
+  const idle = await turn("where she spent the idel time ?");
+  assert(idle.blocks[0].items[0].title === "most-tracked.test", "ranks idle seconds");
+  const active = await turn("active time ?");
+  assert(active.answer.includes("2 h 44 min 6 s of active computer time"), "reads the active total");
+  const sites = await turn("where she spent active time");
+  assert(sites.answer.includes("most-active.test") && sites.answer.includes("47 min 30 s"), "ranks active seconds");
+  assert(sites.answer.includes("incomplete") && sites.blocks[0].items.length === 2, "missing active values do not become zeros or tracked time");
+  const productivity = await turn("did she work productively?");
+  assert(productivity.answer.includes("Assessing productivity requires evidence") && productivity.answer.includes("2 h 44 min 6 s"),
+    "answers the question and gives the amount of recorded activity");
+  assert(!seen.openai.length, "common follow-ups are resolved from structured context");
+});
+
+Deno.test("the team hours shortcut uses the latest report directly", async () => {
+  const seen = { openai: [] as any[], restAuth: [] as string[] };
+  const result = await (await handle(ask("Show team hours"), env(), fakeHttp([], seen))).json();
+  assert(result.answer.includes("hours for the team") && result.sources[0].kind === "time", "uses the latest team total");
+  assert(!seen.openai.length, "does not ask the user to choose a date or a metric");
+});
+
 Deno.test("a person and date answer the pending idle-site question without asking for the metric again", async () => {
   const snapshot = timeSnapshot("2026-11-25", 8);
   const time = snapshot.report_sections[0];
@@ -487,4 +530,122 @@ Deno.test("Tiller is hidden and unreadable for an account without the configured
   const unconfigured = await (await handle(statusRequest(), env({ OPENAI_API_KEY: "" }), http)).json();
   assert(unconfigured.status === "not_configured", "the status check does not need OpenAI");
   assert(seen.openai.length === 0, "neither Tiller configuration nor financial data is forwarded");
+});
+
+const emailSnapshotId = "7fa453a1-7b31-4996-b865-e89abcda9377";
+const replacementReportId = "9b3052d1-de11-4b13-bad0-df09b3107578";
+const semanticDealSection = { source: "fub_deals", status: "complete", payload: { deals: [
+  { deal_id: 11, property: "17 Maple Lane", classification: "closed_by_system_flag", stage: "Closed", stage_entered_at: "2026-11-14T18:30:00Z" },
+  { deal_id: 12, property: "22 Elm Avenue", classification: "closed_by_system_flag", stage: "Closed", stage_entered_at: "2026-10-15T18:30:00Z" },
+] } };
+const emailRecord = (id: string, deal_id: number, date: string, subject: string, excerpt: string) => ({
+  message_id: id, deal_id, date, subject, excerpt, from: "Counsel <counsel@example.test>",
+  mapping: "UNIQUE_PROPERTY_DEAL", kind: "ATTORNEY_MESSAGE",
+});
+const semanticEmailSection = { source: "email_evidence", status: "complete", payload: { mailbox_verified: true, items: [
+  emailRecord("m-delay", 11, "2026-11-20T15:00:00Z", "Re: 17 Maple Lane", "We may need to push signing to next week. The bank hasn't sent the release."),
+  emailRecord("m-insurance", 11, "2026-11-22T15:00:00Z", "Re: policy information", "Please send the insurance declaration."),
+  emailRecord("m-elm", 12, "2026-10-20T15:00:00Z", "Re: 22 Elm Avenue", "We may need to push signing to next week."),
+] } };
+const fakeEmbedding = (inputs: string[]) => (text: string) => {
+  inputs.push(text);
+  return Promise.resolve(Float32Array.from(/possible delay|push signing/i.test(text) ? [1, 0] : [0, 1]));
+};
+
+Deno.test("semantic Gmail ranks by meaning within the date and deal filters, then reads the original email in follow-ups", async () => {
+  const seen = { openai: [] as any[], restAuth: [] as string[] };
+  const inputs: string[] = [];
+  const sections = [semanticEmailSection, semanticDealSection];
+  const original = fakeHttp([call("get_email_evidence", { mode: "semantic", topic: "possible delay", query: "17 Maple Lane" })], seen,
+    { sections, reportId: emailSnapshotId });
+  const question = "Which attorney email about 17 Maple Lane hinted that we might close late in November 2026?";
+  const first = await (await handle(ask(question), env(), original, fakeEmbedding(inputs))).json();
+  assert(first.answer.includes("17 Maple Lane") && first.answer.includes("Nov 20, 2026"), "metadata is read from the matched message");
+  assert(first.blocks[0].items.length === 1 && first.context_tools[0].messageIds[0] === "m-delay", "returns the ranked match and saves its ID");
+  assert(inputs.length === 3 && inputs.every(input => !input.includes("22 Elm")), "filters before embedding");
+  const next = fakeHttp([], seen, { sections: [], reportId: replacementReportId,
+    replyReports: [{ ...report, id: emailSnapshotId, report_sections: sections }] });
+  const history = [{ role: "user", text: question }, { role: "assistant", text: first.answer, context_tools: first.context_tools }];
+  const exact = await (await handle(historyRequest([...history, { role: "user", text: "When exactly did they reply?" }]), env(), next, fakeEmbedding(inputs))).json();
+  assert(exact.answer.includes("Nov 20, 2026") && exact.answer.includes("10:00 AM EST") &&
+    exact.as_of === report.generated_at && exact.blocks.length === 0, "reads the original message’s timestamp without repeating the search");
+  const summary = await (await handle(historyRequest([...history, { role: "user", text: "What did he say in that reply?" }]), env(), next, fakeEmbedding(inputs))).json();
+  assert(summary.answer.includes("push signing to next week") && summary.blocks.length === 0, "gives the saved evidence in text");
+  assert(inputs.length === 3 && seen.openai.length === 1 &&
+    !JSON.stringify(seen.openai).includes("bank hasn't sent the release"), "follow-up doesn't re-embed or send Gmail excerpts to OpenAI");
+  const restricted = await (await handle(historyRequest([...history, { role: "user", text: "When exactly did they reply?" }]),
+    env(), fakeHttp([], seen, { sections: [], reportId: replacementReportId }), fakeEmbedding(inputs))).json();
+  assert(restricted.answer.includes("unavailable") && restricted.sources.length === 0, "rechecks permissions on the original report");
+});
+
+Deno.test("one question can query Follow Up Boss directly and search Gmail by meaning with independent dates", async () => {
+  const seen = { openai: [] as any[], restAuth: [] as string[] };
+  const inputs: string[] = [];
+  const deals = call("list_deals", { filter: "closed", date: "2026-11-01", through: "2026-11-30" });
+  const semantic = call("get_email_evidence", { mode: "semantic", topic: "possible delay", deal_scope: "related" });
+  const http = fakeHttp([{ tool_calls: [...deals.tool_calls, ...semantic.tool_calls] }],
+    seen, { sections: [semanticDealSection, semanticEmailSection], reportId: emailSnapshotId });
+  const text = "How many Follow Up Boss deals closed during November 2026, and find the attorney emails about possible delays?";
+  const answer = await (await handle(ask(text), env(), http, fakeEmbedding(inputs))).json();
+  assert(answer.answer.includes("one deal that entered its current closed stage") && answer.sources.some((s: any) => s.kind === "email"),
+    "both direct numbers and semantic results appear in one response");
+  assert(answer.blocks[1].items.some((m: any) => m.title.includes("22 Elm")), "does not apply the FUB date filter to the independent Gmail question");
+  const continuation = fakeHttp([semantic], seen, { sections: [semanticDealSection, semanticEmailSection], reportId: emailSnapshotId });
+  const scoped = await (await handle(historyRequest([
+    { role: "user", text },
+    { role: "assistant", text: answer.answer, context_tools: answer.context_tools },
+    { role: "user", text: "Which attorney emails expressed concern about those deals?" },
+  ]), env(), continuation, fakeEmbedding(inputs))).json();
+  assert(scoped.context_tools[0].messageIds.join() === "m-delay", "those deals limits vector search to the prior FUB results");
+});
+
+Deno.test("semantic Gmail keeps ranked choices through a clarification and does not run for a direct lookup", async () => {
+  const seen = { openai: [] as any[], restAuth: [] as string[] };
+  const inputs: string[] = [];
+  const http = fakeHttp([call("get_email_evidence", { mode: "semantic", topic: "possible delay" }),
+    call("get_email_evidence", { query: "policy information" })],
+    seen, { sections: [semanticDealSection, semanticEmailSection], reportId: emailSnapshotId });
+  const messages: unknown[] = [];
+  async function turn(text: string) {
+    messages.push({ role: "user", text });
+    const result = await (await handle(historyRequest(messages), env(), http, fakeEmbedding(inputs))).json();
+    messages.push({ role: "assistant", text: result.answer, context_tools: result.context_tools });
+    return result;
+  }
+  const ranked = await turn("Find attorney emails about a potential delay");
+  assert(ranked.context_tools[0].messageIds.length === 2, "multiple candidates are possible");
+  const clarify = await turn("What did he say in that reply?");
+  assert(clarify.answer.startsWith("Which email"), "asks which email before interpreting a pronoun");
+  const selected = await turn("the second one");
+  assert(selected.answer.includes("22 Elm Avenue") && selected.answer.includes("saved excerpt reads"),
+    "the answer to the clarification completes the original request");
+  const direct = await turn("Find the Gmail subject policy information");
+  assert(direct.answer.includes("one matching message") && !direct.context_tools[0].messageIds && inputs.length === 4,
+    "an exact search keeps the original direct path");
+});
+
+Deno.test("the configured embedding provider receives only the topic and eligible subject and excerpt text", async () => {
+  const seen = { openai: [] as any[], restAuth: [] as string[] };
+  const choice = call("get_email_evidence", { mode: "semantic", topic: "possible delay" });
+  const base = fakeHttp([choice, choice], seen, { sections: [semanticDealSection, semanticEmailSection], reportId: emailSnapshotId });
+  const requests: string[][] = [];
+  const network = (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input) !== "https://api.openai.com/v1/embeddings") return base(input, init);
+    const call = JSON.parse(String(init?.body));
+    assert(call.model === "text-embedding-3-small" && call.dimensions === 512, "uses the configured model and vector size");
+    requests.push(call.input);
+    const data = call.input.map((text: string, index: number) => ({
+      index, embedding: Array.from({ length: 512 }, (_, i) => (i === (/possible delay|push signing/i.test(text) ? 0 : 1) ? 1 : 0)),
+    })).reverse();
+    return Promise.resolve(Response.json({ data }));
+  };
+  const text = "Find Gmail emails about a potential delay during November 2026";
+  const disabled = await (await handle(ask(text), env(), network)).json();
+  assert(disabled.answer.includes("temporarily unavailable") && requests.length === 0, "disabled provider sends no email text");
+  const enabled = await (await handle(ask(text), env({ ROTOLO_GMAIL_EMBED_PROVIDER: "openai" }), network)).json();
+  assert(enabled.context_tools[0].messageIds.join() === "m-delay", "uses the response indexes to match the vectors to the original messages");
+  const inputs = requests[0].join("\n");
+  assert(requests.length === Number(1) && requests[0][0] === "possible delay" &&
+    !inputs.includes("counsel@example.test") && !inputs.includes("m-delay") && !inputs.includes("22 Elm") &&
+    !inputs.includes("2026-11-20"), "sends only the authorized subjects and excerpts within the date filter");
 });

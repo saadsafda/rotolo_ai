@@ -151,3 +151,71 @@ Deno.test("the biggest-expense follow-up keeps the spending question’s account
   assertEquals(second.answer, `The biggest expense was $99.00 for Test merchant on ${date}. I checked transactions on Spark Cash Select from ${date} through ${through}.`);
   assertEquals(modelCalls, 1);
 });
+
+Deno.test("the Tiller chat answers account count and expenses and handles a saved clarification in the same conversation", async () => {
+  const balances = await sheetsFixture(["Date", "Account ID", "Account", "Balance", "Time"], [
+    ["11/29/2026", "11/30/2026", "11/28/2026"],
+    ["card", "card", "checking"],
+    ["Spark Cash Select", "Spark Cash Select", "Checking"],
+    [-100, -120, 300],
+    [0, 0, 0],
+  ]);
+  const transactions = await sheetsFixture(["Date", "Transaction ID", "Account", "Amount", "Description", "Category"], [
+    ["11/01/2026", "11/30/2026", "12/01/2026"],
+    ["one", "two", "outside"],
+    ["Spark Cash Select", "Checking", "Checking"],
+    [-99, -55, -500],
+    ["Merchant A", "Merchant B", "Outside range"],
+    ["", "", ""],
+  ]);
+  const env = { get: (key: string) => ({
+    SUPABASE_URL: "https://db.test",
+    SUPABASE_ANON_KEY: "pk",
+    OPENAI_API_KEY: "sk",
+    TILLER_ASSISTANT_USER_ID: "allowed",
+    TILLER_SHEET_ID: balances.cfg.sheetId,
+    TILLER_GOOGLE_SERVICE_ACCOUNT: balances.cfg.credentials,
+  } as Record<string, string>)[key] };
+  let modelCalls = 0;
+  const pendingQuestion = "Which Tiller account and date range should I check?";
+  const http = ((input: string, init?: RequestInit) => {
+    if (input.endsWith("/auth/v1/user")) return Promise.resolve(Response.json({ id: "allowed" }));
+    if (input.startsWith("https://db.test/rest/")) return Promise.resolve(Response.json(input.includes("/profiles?") ? [{ active: true }] : []));
+    if (input.endsWith("/chat/completions")) {
+      modelCalls++;
+      return Promise.resolve(Response.json({ choices: [{ message: { tool_calls: [{ function: {
+        name: "clarify_request", arguments: JSON.stringify({ question: pendingQuestion }),
+      } }] } }] }));
+    }
+    return input.includes("Transactions") ? transactions.http(input, init) : balances.http(input, init);
+  }) as typeof fetch;
+  const messages: unknown[] = [];
+  async function turn(text: string) {
+    messages.push({ role: "user", text });
+    const req = new Request("https://fn.test/ask-portfolio", {
+      method: "POST", headers: { authorization: "Bearer user-jwt" }, body: JSON.stringify({ messages }),
+    });
+    const result = await (await handle(req, env, http)).json();
+    messages.push({ role: "assistant", text: result.answer, context_tools: result.context_tools });
+    return result;
+  }
+  const overview = await turn("what’s update on tiler ?");
+  assertEquals(overview.answer.includes("financial accounts"), true);
+  const expenses = await turn("expenses");
+  assertEquals(expenses.context_tools[0].args.mode, "spending");
+  assertEquals(expenses.answer.includes("across the connected accounts"), true);
+  const clarification = await turn("Can you check a different Tiller account?");
+  assertEquals(clarification.answer, pendingQuestion);
+  const yes = await turn("yes");
+  assertEquals(yes.answer, pendingQuestion);
+  assertEquals(yes.context_tools, clarification.context_tools);
+  const dates = await turn("check expense from tiller on the date of 1-11 2026 to 30 11 2026");
+  assertEquals(dates.answer, "Recorded spending was $154.00 across the connected accounts from 2026-11-01 through 2026-11-30.");
+  const largest = await turn("what was the biggest expense?");
+  assertEquals(largest.answer.includes("$99.00 for Merchant A"), true);
+  const accounts = await turn("how many tiller accounts we have ?");
+  assertEquals(accounts.answer.includes("2 financial accounts. They are Spark Cash Select, Checking."), true);
+  const ambiguous = await turn("check expenses in Tiller from 03/04/2026 to 05/06/2026");
+  assertEquals(ambiguous.answer.startsWith("Which date did you mean?"), true);
+  assertEquals(modelCalls, 1);
+});
